@@ -18,9 +18,21 @@ interface Input { line: string; src: Source }
 const inputWaiters: ((i: Input) => void)[] = [];
 // 좌석 확보 대기 중이 아닐 때 텔레그램으로 뭔가 오면 현재 상태로 답한다 (watch() 가 채운다)
 let describeStatus = (): string => '감시 준비 중';
+// '정리' 는 좌석 확보 대기 중에도 바로 처리한다 (watch() 가 채운다)
+let cleanupTabs = async (): Promise<string> => '감시 준비 중이라 정리할 탭이 없습니다.';
+const CLEANUP_CMDS = ['정리', '/정리', 'clean', '/clean'];
 const onInput = (raw: string, src: Source) => {
   const line = raw.trim();
   if (!line) return;
+  if (CLEANUP_CMDS.includes(line.toLowerCase())) {
+    void cleanupTabs()
+      .catch((e) => `탭 정리 실패: ${(e as Error).message.split('\n')[0]}`)
+      .then((msg) => {
+        log(msg);
+        if (src === '텔레그램') void replyTelegram(msg);
+      });
+    return;
+  }
   const w = inputWaiters.shift();
   if (w) { w({ line, src }); return; }
   if (src === '텔레그램') void replyTelegram(describeStatus());
@@ -223,6 +235,32 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
       return `${t.label} · 잔여 ${n ?? '-'} · ${w?.lastText ?? '-'}`;
     });
     return [heldCount ? '좌석 확보 — 결제 대기 중' : blocked ? '좌석표 차단(429) — 잔여석 수만 확인 중' : '감시 중', ...lines].join('\n');
+  };
+
+  // '정리': 감시 탭, 자리를 보고 있는 회차 탭, 결제 화면으로 보이는 탭만 남기고 나머지를 닫는다.
+  // 결제 화면 = CGV /mpy/ 페이지, CGV 밖 사이트(PG·카드사 창), 그런 탭이 띄운 팝업
+  const looksLikePayment = async (p: Page, depth = 0): Promise<boolean> => {
+    const url = p.url();
+    if (/^https?:/.test(url) && (!new URL(url).hostname.endsWith('cgv.co.kr') || url.includes('/mpy/'))) return true;
+    const opener = depth < 5 ? await p.opener().catch(() => null) : null;
+    return !!opener && looksLikePayment(opener, depth + 1);
+  };
+  cleanupTabs = async () => {
+    const watching = new Set<Page>();
+    for (const w of workers.values()) {
+      // 지난 회차·결제 완료로 뺀 회차의 탭은 지금 쓰는 중(busy)이 아니면 정리 대상
+      if (w.busy || live().some((t) => t.key === w.t.key)) watching.add(w.page);
+    }
+    let paying = 0;
+    let closed = 0;
+    for (const p of ctx.pages()) {
+      if (p === sweepPage || watching.has(p)) continue;
+      if (await looksLikePayment(p)) { paying++; continue; }
+      await p.close().catch(() => {});
+      closed++;
+    }
+    const kept = `남은 탭: 감시 1 · 회차 ${watching.size} · 결제 추정 ${paying}`;
+    return closed ? `탭 ${closed}개 닫음 — ${kept}` : `닫을 탭이 없습니다 — ${kept}`;
   };
 
   const centerLabel = config.centerRow % 1
