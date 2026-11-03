@@ -40,12 +40,12 @@ function windowsToast(title: string, message: string): string {
     '$n = New-Object System.Windows.Forms.NotifyIcon',
     '$n.Icon = [System.Drawing.SystemIcons]::Information',
     '$n.Visible = $true',
-    '$n.ShowBalloonTip(10000, $env:CGV_TOAST_T, $env:CGV_TOAST_M, "Info")',
+    '$n.ShowBalloonTip(10000, $env:MW_TOAST_T, $env:MW_TOAST_M, "Info")',
     'Start-Sleep -Seconds 11',
     '$n.Dispose()',
   ].join('; ');
   const child = spawn('powershell.exe', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', ps], {
-    env: { ...process.env, CGV_TOAST_T: title, CGV_TOAST_M: message },
+    env: { ...process.env, MW_TOAST_T: title, MW_TOAST_M: message },
     detached: true,
     stdio: 'ignore',
   });

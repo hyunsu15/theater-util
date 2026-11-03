@@ -1,6 +1,9 @@
-// 이 파일의 함수들은 page.evaluate() / addInitScript() 로 CGV 페이지 안에서 실행된다.
-// 함수 소스가 그대로 브라우저로 넘어가므로 바깥 스코프(import 등)를 참조하면 안 된다.
-// 공통 헬퍼는 installHelpers() 가 페이지마다 window.__cgv 에 미리 심어 둔다.
+// 이 파일의 함수들은 page.evaluate() 로 CGV 페이지 안에서 실행된다.
+// 함수 소스가 그대로 브라우저로 넘어가므로 바깥 스코프(import 등)를 참조하면 안 된다 (타입 import 는 괜찮다).
+// 공통 헬퍼는 installHelpers() 가 페이지마다 window.__mw 에 미리 심어 둔다 (../pageHelpers.ts).
+
+import type { MwWindow } from '../pageHelpers.ts';
+import type { GrabResult, GrabStatus, SeatRule, SweepResult } from '../types.ts';
 
 // ── 타입 ──────────────────────────────────────────────
 
@@ -9,11 +12,6 @@ export interface SweepArgs {
   movie: string;
   screen: string;
   days: string[];
-}
-
-export interface SweepResult {
-  counts: Record<string, number>; // '20261016_1800' → 잔여석
-  err: number;
 }
 
 export interface StepArgs {
@@ -35,76 +33,7 @@ export interface SwitchArgs extends StepArgs {
   toOther: boolean; // true = 대상이 아닌 아무 회차로, false = 대상 회차로
 }
 
-export interface PickArgs extends StepArgs {
-  rowMin: number; // A=0
-  rowMax: number;
-  colMin: number;
-  colMax: number;
-  centerRow: number;
-  centerCol: number;
-  rowWeight: number;
-  allowPreferential: boolean;
-  testSeat: string;
-  exclude: string[]; // 기억해 둔(ㅇㅇ · r 로 답한) 좌석 — 잡지 않는다
-}
-
-export type GrabStatus = 'OK' | 'HELD' | 'NOZ' | 'SOLDOUT' | 'LOST' | 'PARTIAL' | 'NOTHEATER' | 'NOLOGIN' | 'ERR';
-
-export interface GrabResult {
-  status: GrabStatus;
-  ms: number;
-  seat?: string;
-  price?: string;
-  cands?: string[];
-  free?: number;
-  near?: string; // 명당이 없을 때, 중심에 가장 가까운 빈자리 (참고용)
-  msg?: string;
-}
-
-interface CgvHelpers {
-  sl: (ms: number) => Promise<void>;
-  T: (e: Element | null | undefined) => string;
-  vis: (e: Element) => boolean;
-  fire: (e: Element) => void;
-  buttons: () => HTMLButtonElement[];
-  until: <V>(fn: () => V | null | undefined | false, n: number, ms: number, deadline: number) => Promise<V | null>;
-}
-
-// ── 헬퍼 (모든 페이지에 미리 설치) ─────────────────────
-
-export function installHelpers(): void {
-  const w = window as unknown as { __cgv?: CgvHelpers };
-  if (w.__cgv) return;
-  const sl = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-  w.__cgv = {
-    sl,
-    T: (e) => ((e && e.textContent) || '').replace(/\s+/g, ''),
-    vis: (e) => {
-      const r = e.getBoundingClientRect();
-      return r.width > 0 && r.height > 0 && r.top < innerHeight && r.bottom > 0;
-    },
-    // 일부 버튼은 .click() 이 안 먹어서 포인터 이벤트 순서를 그대로 흉내 낸다.
-    // dispatchEvent 는 위에 덮인 레이어와 상관없이 그 요소로 바로 간다
-    fire: (el) => {
-      const r = el.getBoundingClientRect();
-      const o = { bubbles: true, cancelable: true, view: window, clientX: r.left + r.width / 2, clientY: r.top + r.height / 2 };
-      for (const tp of ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click']) {
-        el.dispatchEvent(tp.startsWith('pointer') ? new PointerEvent(tp, o) : new MouseEvent(tp, o));
-      }
-    },
-    buttons: () => [...document.querySelectorAll<HTMLButtonElement>('button')],
-    until: async (fn, n, ms, deadline) => {
-      for (let i = 0; i < n; i++) {
-        if (Date.now() > deadline) return null;
-        let v = null;
-        try { v = fn(); } catch { /* 아직 렌더 전 */ }
-        if (v) return v as any;
-        await sl(ms);
-      }
-      return null;
-    },
-  };
-}
+export interface PickArgs extends StepArgs, SeatRule {}
 
 // ── 잔여석 수 ──────────────────────────────────────────
 
@@ -134,7 +63,7 @@ export async function sweepInPage({ siteNo, movie, screen, days }: SweepArgs): P
 // ── 1) 스케줄 페이지 → 회차 선택 → 인원 페이지 (처음 들어갈 때) ─────
 
 export async function gotoShowtimeInPage(a: ShowtimeArgs): Promise<GrabResult> {
-  const H = (window as unknown as { __cgv: CgvHelpers }).__cgv;
+  const H = (window as unknown as MwWindow).__mw;
   const { T, fire, until } = H;
   const t0 = Date.now();
   const DL = t0 + a.deadlineMs;
@@ -169,9 +98,7 @@ export async function gotoShowtimeInPage(a: ShowtimeArgs): Promise<GrabResult> {
         30, 100, DL,
       );
       if (!input) return R('ERR', { msg: '극장 검색창 안 열림' });
-      // React 가 값을 알아채도록 네이티브 setter 로 넣고 input 이벤트를 쏜다
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, a.siteName);
-      input.dispatchEvent(new Event('input', { bubbles: true }));
+      H.setInput(input, a.siteName);
       await H.sl(150);
       input.closest('.cgv-modal')?.querySelector<HTMLButtonElement>('button.btn-sch')?.click();
       // 검색 결과는 지역 목록 아래에 그려져 화면 밖일 수 있다 — 크기만 있으면 누를 수 있다
@@ -282,7 +209,7 @@ export async function gotoShowtimeInPage(a: ShowtimeArgs): Promise<GrabResult> {
 // 열린 좌석표는 그려진 순간의 사진이라 다시 열어도 안 바뀐다. 회차를 바꿨다 돌아와야 새로 받아온다
 
 export async function switchShowtimeInPage(a: SwitchArgs): Promise<GrabResult> {
-  const H = (window as unknown as { __cgv: CgvHelpers }).__cgv;
+  const H = (window as unknown as MwWindow).__mw;
   const { T, fire, until } = H;
   const t0 = Date.now();
   const DL = t0 + a.deadlineMs;
@@ -303,7 +230,7 @@ export async function switchShowtimeInPage(a: SwitchArgs): Promise<GrabResult> {
 // ── 2) 인원 (일반 1) → 좌석 선택 화면 열기 → 그 안에서 인원 다시 적용 ──
 
 export async function openPickerInPage(a: StepArgs): Promise<GrabResult> {
-  const H = (window as unknown as { __cgv: CgvHelpers }).__cgv;
+  const H = (window as unknown as MwWindow).__mw;
   const { T, fire, until, vis, buttons } = H;
   const t0 = Date.now();
   const DL = t0 + a.deadlineMs;
@@ -348,7 +275,7 @@ export async function openPickerInPage(a: StepArgs): Promise<GrabResult> {
 // ── 3) 좌석표 읽기 → 명당이 있으면 클릭 → 선택완료 → 'N원 결제하기' 확인 ──
 
 export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
-  const H = (window as unknown as { __cgv: CgvHelpers }).__cgv;
+  const H = (window as unknown as MwWindow).__mw;
   const { T, until, vis, buttons } = H;
   const t0 = Date.now();
   const DL = t0 + a.deadlineMs;
@@ -372,45 +299,22 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
   }
   const free = Object.values(byLabel).map((o) => o.b).filter((b) => !/seatDisabled/.test(b.className));
 
-  // 명당 점수: 중심(열 알파벳 중앙, 번호 중앙)에서의 거리. 작을수록 좋다
-  const cand: { b: HTMLButtonElement; k: string; s: number }[] = [];
-  for (const b of free) {
-    const k = T(b);
-    const m = /^([A-Z])(\d+)$/.exec(k);
-    if (!m || a.exclude.includes(k)) continue;
-    if (a.testSeat) {
-      if (k === a.testSeat) cand.push({ b, k, s: 0 });
-      continue;
-    }
-    if (/seatPreferential/.test(b.className) && !a.allowPreferential) continue;
-    const row = m[1].charCodeAt(0) - 65;
-    const col = Number(m[2]);
-    if (row < a.rowMin || row > a.rowMax || col < a.colMin || col > a.colMax) continue;
-    cand.push({ b, k, s: Math.hypot((row - a.centerRow) * a.rowWeight, col - a.centerCol) });
-  }
-  cand.sort((x, y) => x.s - y.s);
-  if (!cand.length) {
-    // 참고용: 범위 밖이라도 중심에 가장 가까운 빈자리 (우선석 제외)
-    let near = '';
-    let best = Infinity;
-    for (const b of free) {
-      const m = /^([A-Z])(\d+)$/.exec(T(b));
-      if (!m || /seatPreferential/.test(b.className) || a.exclude.includes(m[0])) continue;
-      const s = Math.hypot((m[1].charCodeAt(0) - 65 - a.centerRow) * a.rowWeight, Number(m[2]) - a.centerCol);
-      if (s < best) { best = s; near = m[0]; }
-    }
-    return R('NOZ', { free: free.length, near });
-  }
+  // 명당 순서: 중심(열 알파벳 중앙, 번호 중앙)에 가까운 좌석부터 (공통 규칙)
+  const { cands: cand, near } = H.rankSeats(
+    free.map((b) => ({ seat: b, k: T(b), pref: /seatPreferential/.test(b.className) })),
+    a,
+  );
+  if (!cand.length) return R('NOZ', { free: free.length, near });
 
   // 좌석 클릭 → (장애인석이면 확인) → 선택완료 — 이 구간은 남이 채 가지 않게 쉬지 않는다
   const c = cand[0];
-  c.b.click();
+  c.seat.click();
   const ok = await until(() => [...document.querySelectorAll<HTMLElement>('button,a,[role=button]')].find((b) => T(b) === '확인' && vis(b)), 4, 80, DL);
   ok?.click();
   const done = await until(() => buttons().find((b) => T(b) === '선택완료' && vis(b) && !b.disabled), 25, 80, DL);
   if (!done) {
     // 왜 막혔는지 남긴다 — 좌석이 선택됐는지, 선택완료 상태, 떠 있는 안내 문구(누가 먼저 잡았을 때 등)
-    const sel = /seatMap_active/.test(c.b.className) ? '선택됨' : '선택 안 됨';
+    const sel = /seatMap_active/.test(c.seat.className) ? '선택됨' : '선택 안 됨';
     const btn = buttons().find((b) => T(b) === '선택완료');
     const note = [...document.querySelectorAll('[class*=toast],[class*=Toast],[class*=alert],[role=alert],[role=dialog]')]
       .filter(vis).map((e) => T(e).slice(0, 60)).filter((x) => x && !x.includes('screen')).slice(0, 2).join(' / ');

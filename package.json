@@ -1,14 +1,14 @@
 {
-  "name": "cgv-watcher",
+  "name": "movie-watcher",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "CGV 명당 좌석 감시 · 자동 선점 (결제 직전까지)",
+  "description": "영화관(CGV · 롯데시네마 · 메가박스) 명당 좌석 감시 · 자동 선점 (결제 직전까지)",
   "scripts": {
-    "start": "node --use-system-ca --env-file-if-exists=.env src/watch.ts",
-    "login": "node --use-system-ca --env-file-if-exists=.env src/watch.ts --login",
-    "test-notify": "node --use-system-ca --env-file-if-exists=.env src/watch.ts --test-notify",
-    "test-reply": "node --use-system-ca --env-file-if-exists=.env src/watch.ts --test-reply",
+    "start": "node --use-system-ca src/main.ts",
+    "login": "node --use-system-ca src/main.ts --login",
+    "test-notify": "node --use-system-ca src/main.ts --test-notify",
+    "test-reply": "node --use-system-ca src/main.ts --test-reply",
     "typecheck": "tsc --noEmit"
   },
   "engines": {

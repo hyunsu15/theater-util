@@ -1,17 +1,19 @@
 import readline from 'node:readline';
 import { chromium, type BrowserContext, type Page } from 'playwright-core';
-import { config, loginUrl, scheduleUrl, type Target } from './config.ts';
+import { loadCinema } from './cinemas/index.ts';
+import { installHelpers } from './cinemas/pageHelpers.ts';
+import type { GrabResult, SeatRule } from './cinemas/types.ts';
+import { config, type Target } from './config.ts';
 import { listenTelegram, notify, replyTelegram } from './notify.ts';
-import {
-  gotoShowtimeInPage, installHelpers, openPickerInPage, payStepInPage, pickSeatInPage, sweepInPage, switchShowtimeInPage,
-  type GrabResult,
-} from './pageScripts.ts';
 import { clearSkips, describeSkips, rememberSkip, skipCount, skippedSeats } from './skipMemory.ts';
 
 const args = new Set(process.argv.slice(2));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const ts = () => new Date().toTimeString().slice(0, 8);
 const log = (msg: string) => console.log(`[${ts()}] ${msg}`);
+
+// 환경 파일 이름(cgv- / lotte- / megabox-)으로 정해진 영화관. 사이트별 화면 조작은 전부 이 안에 있다
+const cinema = await loadCinema(config.cinema);
 
 // ── 사용자 입력 (콘솔 또는 텔레그램 답장) ─────────────────
 type Source = '콘솔' | '텔레그램';
@@ -71,7 +73,7 @@ async function openBrowser(): Promise<{ ctx: BrowserContext; page: Page }> {
   // 좌석 화면 조작에 쓰는 공통 헬퍼를 모든 페이지에 미리 심어 둔다
   await ctx.addInitScript(installHelpers);
   // 탭 제목 앞에 라벨을 붙여 봇이 띄운 창인지 바로 알아보게 한다.
-  // CGV 가 페이지를 넘길 때마다 제목을 다시 쓰므로 <head> 변화를 지켜보며 다시 붙인다
+  // 사이트가 페이지를 넘길 때마다 제목을 다시 쓰므로 <head> 변화를 지켜보며 다시 붙인다
   if (config.tabLabel) {
     await ctx.addInitScript((label: string) => {
       const prefix = `[${label}] `;
@@ -88,57 +90,26 @@ async function openBrowser(): Promise<{ ctx: BrowserContext; page: Page }> {
   return { ctx, page };
 }
 
-async function isLoggedIn(ctx: BrowserContext): Promise<boolean> {
-  const cookies = await ctx.cookies('https://cgv.co.kr');
-  return cookies.some((c) => c.name === 'accessToken' && c.value);
-}
+const isLoggedIn = (ctx: BrowserContext) => cinema.isLoggedIn(ctx);
 
 // 로그인 폼에 캡차가 있어서 사람이 직접 해야 한다. 열린 창에서 로그인할 때까지 기다린다
 async function waitForLogin(ctx: BrowserContext, page: Page): Promise<void> {
   if (await isLoggedIn(ctx)) return;
   // 자동 로그인이면 사이트를 한 번 열 때 토큰이 다시 발급될 수 있다
-  await page.goto('https://cgv.co.kr/', { waitUntil: 'domcontentloaded' }).catch(() => {});
+  await page.goto(cinema.homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
   await sleep(3000);
   if (await isLoggedIn(ctx)) return;
-  await page.goto(loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
-  log('열린 브라우저 창에서 CGV 로그인을 해 주세요 (자동 로그인 체크 권장)...');
+  await page.goto(cinema.loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+  log(`열린 브라우저 창에서 ${cinema.name} 로그인을 해 주세요 (자동 로그인 체크 권장)...`);
   while (!(await isLoggedIn(ctx))) await sleep(3000);
   log('로그인 확인됨');
-}
-
-// ── 결제 화면까지 진행 ─────────────────────────────────
-async function goToPayment(page: Page): Promise<boolean> {
-  for (let i = 0; i < 30; i++) {
-    if (page.url().includes('/mpy/')) return true;
-    try {
-      await page.evaluate(payStepInPage);
-    } catch {
-      // 클릭으로 페이지가 이동하면 evaluate 가 끊긴다 — 정상
-    }
-    await sleep(config.payStepMs);
-  }
-  return page.url().includes('/mpy/');
-}
-
-// 좌석을 놓아준다. 결제 화면의 뒤로가기 → 스케줄 페이지 이동이면 예약 세션이 풀린다
-async function releaseSeat(page: Page): Promise<void> {
-  try {
-    await page.evaluate(() => {
-      const bk = [...document.querySelectorAll<HTMLElement>('button,a')].find(
-        (b) => (b.textContent || '').replace(/\s+/g, '') === '뒤로가기' || b.getAttribute('aria-label') === '뒤로가기',
-      );
-      bk?.click();
-    });
-    await sleep(1500);
-  } catch { /* 이동 중 끊김 */ }
-  await page.goto(scheduleUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
 }
 
 type HoldAction = 'paid' | 'resume' | 'quit';
 
 // 좌석을 잡은 뒤: 사용자가 콘솔에 답할 때까지 알림을 반복한다
 async function holdLoop(target: Target, r: GrabResult): Promise<HoldAction> {
-  const title = `CGV 좌석 확보! ${r.seat} · ${target.label}`;
+  const title = `${cinema.name} 좌석 확보! ${r.seat} · ${target.label}`;
   const body = [
     `좌석: ${r.seat}`,
     `시간: ${target.label}`,
@@ -190,7 +161,7 @@ async function holdLoop(target: Target, r: GrabResult): Promise<HoldAction> {
 
 // ── 감시 ──────────────────────────────────────────────
 // 맨 앞 '감시' 탭이 잔여석 수를 자주 확인하고, 회차마다 하나씩 있는 '회차' 탭이 좌석표를 열어 잡는다.
-// 좌석표 요청은 CGV 가 너무 잦으면 24시간 차단하므로 전체 합계를 분당 상한으로 묶는다.
+// 좌석표 요청은 영화관(특히 CGV)이 너무 잦으면 24시간 차단하므로 전체 합계를 분당 상한으로 묶는다.
 
 interface Worker {
   t: Target;
@@ -225,7 +196,7 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
   let errStreak = 0;
   let heldCount = 0; // 좌석을 잡고 결제 대기 중인 수 — 0 이 아니면 다른 진입을 멈춘다
   let stopped = false;
-  let blocked = false; // CGV 가 좌석표를 막았으면(429) 진입을 멈춘다
+  let blocked = false; // 영화관이 좌석표를 막았으면(429) 진입을 멈춘다
 
   const live = () => config.targets.filter((t) => t.at.getTime() > Date.now() && !done.has(t.key));
 
@@ -234,11 +205,11 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
     if (blocked) return;
     blocked = true;
     log('좌석표 요청이 차단됨(429) — 좌석표 열기를 멈추고 잔여석 수만 확인합니다.');
-    await notify('CGV 좌석표 차단(429)', '좌석표 요청이 막혔습니다. 잔여석 수만 계속 확인합니다. 보통 24시간 뒤 풀립니다.');
+    await notify(`${cinema.name} 좌석표 차단(429)`, '좌석표 요청이 막혔습니다. 잔여석 수만 계속 확인합니다. 보통 24시간 뒤 풀립니다.');
   };
   const watchSeatLoads = (w: Worker) => {
     w.page.on('response', (res) => {
-      if (!res.url().includes('searchIfSeatData')) return;
+      if (!cinema.isSeatMapResponse(res.url())) return;
       w.seatLoads++;
       if (res.status() === 429) void onBlocked();
     });
@@ -248,7 +219,7 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
   const workers = new Map<string, Worker>();
   for (const t of live()) {
     const page = await ctx.newPage();
-    await page.goto(scheduleUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    await page.goto(cinema.scheduleUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
     const w: Worker = { t, page, busy: false, lastScan: 0, parked: false, retryAt: 0, seatLoads: 0, lastText: '아직 확인 전' };
     watchSeatLoads(w);
     workers.set(t.key, w);
@@ -270,10 +241,10 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
   };
 
   // '정리': 감시 탭, 자리를 보고 있는 회차 탭, 결제 화면으로 보이는 탭만 남기고 나머지를 닫는다.
-  // 결제 화면 = CGV /mpy/ 페이지, CGV 밖 사이트(PG·카드사 창), 그런 탭이 띄운 팝업
+  // 결제 화면 = 영화관의 결제 페이지, 영화관 밖 사이트(PG·카드사 창), 그런 탭이 띄운 팝업
   const looksLikePayment = async (p: Page, depth = 0): Promise<boolean> => {
     const url = p.url();
-    if (/^https?:/.test(url) && (!new URL(url).hostname.endsWith('cgv.co.kr') || url.includes('/mpy/'))) return true;
+    if (/^https?:/.test(url) && (!cinema.isOwnHost(new URL(url).hostname) || cinema.isPaymentUrl(url))) return true;
     const opener = depth < 5 ? await p.opener().catch(() => null) : null;
     return !!opener && looksLikePayment(opener, depth + 1);
   };
@@ -298,7 +269,7 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
   const centerLabel = config.centerRow % 1
     ? `${rowName(Math.floor(config.centerRow))}/${rowName(Math.ceil(config.centerRow))}`
     : rowName(config.centerRow);
-  log(`감시 시작: ${live().map((t) => t.label).join(', ')} / ${config.movie} ${config.screen} — 탭 ${workers.size + 1}개`);
+  log(`${cinema.name} ${config.siteName || config.siteNo} (${config.envFile}) 감시 시작: ${live().map((t) => t.label).join(', ')} / ${config.movie} ${config.screen} — 탭 ${workers.size + 1}개`);
   log(`명당: ${rowName(config.rowMin)}~${rowName(config.rowMax)}열 ${config.colMin}~${config.colMax}번, 중심 ${centerLabel}열 ${config.centerCol}번` +
     (config.testSeat ? ` | 테스트 좌석 ${config.testSeat}` : ''));
   log(`주기: 잔여석 ${config.sweepMinMs / 1000}~${config.sweepMaxMs / 1000}초, 정기 점검 분당 ${config.scanPerMin}회, 좌석표 상한 분당 ${config.maxSeatMapPerMin}회`);
@@ -311,15 +282,15 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
     for (let i = 0; i < n; i++) seatMapTimes.push(now);
     return true;
   };
-  const isParked = (w: Worker) => w.parked && w.page.url().includes('selectVisitorCnt');
-  // 들어와 있는 탭은 다른 회차를 거쳐 돌아오므로 좌석표를 두 번 받는다
-  const costOf = (w: Worker) => (isParked(w) ? 2 : 1);
+  // 좌석 화면에서 대기하며 좌석표만 새로 받을 수 있는 탭 (영화관이 refresh 를 지원할 때만)
+  const isParked = (w: Worker) => w.parked && !!cinema.refresh?.isParked(w.page);
+  const costOf = (w: Worker) => (isParked(w) ? cinema.refresh!.cost : 1);
 
   const countError = async (msg: string) => {
     errStreak++;
     if (errStreak >= 5 && !alerted.errors) {
       alerted.errors = true;
-      await notify('CGV 감시 오류 반복', `연속 ${errStreak}회 실패
+      await notify(`${cinema.name} 감시 오류 반복`, `연속 ${errStreak}회 실패
 ${msg}`);
     }
   };
@@ -338,10 +309,10 @@ ${msg}`);
     return run;
   };
   const handleHeldOne = async (w: Worker, r: GrabResult) => {
-    if (stopped) { await releaseSeat(w.page); return; }
+    if (stopped) { await cinema.releaseSeat(w.page); return; }
     try {
       await w.page.bringToFront().catch(() => {});
-      if (!(await goToPayment(w.page))) log(`결제화면 진입 실패 (${r.status} ${r.seat}). 브라우저 창에서 직접 확인하세요.`);
+      if (!(await cinema.goToPayment(w.page))) log(`결제화면 진입 실패 (${r.status} ${r.seat}). 브라우저 창에서 직접 확인하세요.`);
       const action = await holdLoop(w.t, r);
       if (action === 'quit') { stopped = true; return; }
       if (action === 'paid') {
@@ -360,7 +331,7 @@ ${msg}`);
         }
       } else {
         log('좌석을 놓고 감시를 재개합니다.');
-        await releaseSeat(w.page);
+        await cinema.releaseSeat(w.page);
         w.parked = false;
       }
     } finally {
@@ -368,43 +339,12 @@ ${msg}`);
     }
   };
 
-  // 단계 대기(여러 곳)만큼 제한 시간을 늘려서, 느리게 해도 시간 초과로 끊기지 않게 한다
-  const stepArgs = () => ({ deadlineMs: config.stepTimeoutMs + config.stepDelayMs * 5, stepDelayMs: config.stepDelayMs });
-  const pickArgs = (t: Target) => ({
+  const seatRule = (t: Target): SeatRule => ({
     rowMin: config.rowMin, rowMax: config.rowMax, colMin: config.colMin, colMax: config.colMax,
     centerRow: config.centerRow, centerCol: config.centerCol, rowWeight: config.rowWeight,
     allowPreferential: config.allowPreferential, testSeat: config.testSeat,
     exclude: skippedSeats(t),
-    ...stepArgs(),
   });
-
-  // 처음 들어가기: 스케줄 → (매진이면 다른 회차 경유) → 인원 → 좌석 화면 → 명당 확인
-  const coldEnter = async (w: Worker): Promise<GrabResult> => {
-    await w.page.goto(scheduleUrl, { waitUntil: 'domcontentloaded' });
-    if (config.pageSettleMs > 0) await sleep(config.pageSettleMs);
-    const g = await w.page.evaluate(gotoShowtimeInPage, {
-      siteNo: config.siteNo, siteName: config.siteName, movie: config.movie, screen: config.screen, ymd: w.t.ymd, tgt: w.t.tgt, ...stepArgs(),
-    });
-    if (g.status !== 'OK') return g;
-    const o = await w.page.evaluate(openPickerInPage, stepArgs());
-    if (o.status !== 'OK') return o;
-    const r = await w.page.evaluate(pickSeatInPage, pickArgs(w.t));
-    return g.msg ? { ...r, msg: [g.msg, r.msg].filter(Boolean).join(' ') } : r;
-  };
-
-  // 좌석 화면에 들어와 있는 탭: 다른 회차 → 대상 회차로 바꿔 좌석표를 새로 받은 뒤 바로 명당 확인
-  const refreshParked = async (w: Worker): Promise<GrabResult> => {
-    const s1 = await w.page.evaluate(switchShowtimeInPage, { tgt: w.t.tgt, toOther: true, ...stepArgs() });
-    if (s1.status !== 'OK') return s1;
-    const before = w.seatLoads;
-    const s2 = await w.page.evaluate(switchShowtimeInPage, { tgt: w.t.tgt, toOther: false, ...stepArgs() });
-    if (s2.status !== 'OK') return s2;
-    const o = await w.page.evaluate(openPickerInPage, stepArgs());
-    if (o.status !== 'OK') return o;
-    // 대상 회차 좌석표가 새로 도착할 때까지 (최대 5초) — 옛 좌석표를 읽으면 빈자리를 놓친다
-    for (let i = 0; i < 50 && w.seatLoads <= before; i++) await sleep(100);
-    return w.page.evaluate(pickSeatInPage, pickArgs(w.t));
-  };
 
   // 한 회차 탭에서 좌석표 확인
   const walkIn = async (w: Worker, reason: '증가' | '정기' | '입장') => {
@@ -413,7 +353,9 @@ ${msg}`);
     const t0 = Date.now();
     try {
       const mode = isParked(w) ? '새로고침' : '입장';
-      const r = mode === '새로고침' ? await refreshParked(w) : await coldEnter(w);
+      const r = mode === '새로고침'
+        ? await cinema.refresh!.run(w.page, w.t, seatRule(w.t), () => w.seatLoads)
+        : await cinema.enter(w.page, w.t, seatRule(w.t));
       // 좌석 화면에서 명당만 없던 경우에만 그 자리에 대기. 그 외에는 다음에 처음부터 다시 들어간다
       w.parked = r.status === 'NOZ';
       const parts = [
@@ -435,7 +377,7 @@ ${msg}`);
       if (r.status === 'NOLOGIN') {
         if (!alerted.login) {
           alerted.login = true;
-          await notify('CGV 로그인 풀림', `${w.t.label} 확인 중 로그인 페이지로 이동됨
+          await notify(`${cinema.name} 로그인 풀림`, `${w.t.label} 확인 중 로그인 페이지로 이동됨
 열린 브라우저 창에서 다시 로그인해 주세요`);
           await w.page.bringToFront().catch(() => {});
         }
@@ -445,8 +387,8 @@ ${msg}`);
       if (r.status === 'NOTHEATER') {
         if (!alerted.theater) {
           alerted.theater = true;
-          await notify('CGV 극장 선택 풀림', `${w.t.label} 확인 중 극장 선택이 비어 있음
-브라우저 창에서 예매 → 극장(siteNo ${config.siteNo})을 한 번 선택해 주세요`);
+          await notify(`${cinema.name} 극장 선택 풀림`, `${w.t.label} 확인 중 극장 선택이 비어 있음
+브라우저 창에서 예매 → 극장(${config.siteName || config.siteNo})을 한 번 선택해 주세요`);
         }
       } else {
         alerted.theater = false;
@@ -472,6 +414,9 @@ ${msg}`);
   };
 
   // 잔여석 수 확인 (감시 탭)
+  const onOwnSite = (p: Page) => {
+    try { return cinema.isOwnHost(new URL(p.url()).hostname); } catch { return false; }
+  };
   const sweepLoop = async () => {
     let n = 0;
     while (!stopped) {
@@ -479,24 +424,21 @@ ${msg}`);
       const targets = live();
       try {
         // 오래 켜 둔 페이지는 가끔 새로 고친다
-        if (n % 30 === 0 || !sweepPage.url().startsWith('https://cgv.co.kr')) {
-          await sweepPage.goto(scheduleUrl, { waitUntil: 'domcontentloaded' });
+        if (n % 30 === 0 || !onOwnSite(sweepPage)) {
+          await sweepPage.goto(cinema.scheduleUrl, { waitUntil: 'domcontentloaded' });
         }
         n++;
         if (!(await isLoggedIn(ctx))) {
           if (!alerted.login) {
             alerted.login = true;
-            await notify('CGV 로그인 풀림', '열린 브라우저 창에서 다시 로그인해 주세요');
+            await notify(`${cinema.name} 로그인 풀림`, '열린 브라우저 창에서 다시 로그인해 주세요');
           }
           await waitForLogin(ctx, sweepPage);
           alerted.login = false;
           n = 0;
           continue;
         }
-        const sw = await sweepPage.evaluate(sweepInPage, {
-          siteNo: config.siteNo, movie: config.movie, screen: config.screen,
-          days: [...new Set(targets.map((t) => t.ymd))],
-        });
+        const sw = await cinema.sweep(sweepPage, [...new Set(targets.map((t) => t.ymd))]);
         const rises: Target[] = [];
         for (const t of targets) {
           const c = sw.counts[t.key];
@@ -574,7 +516,7 @@ ${msg}`);
 // ── 진입점 ────────────────────────────────────────────
 async function main(): Promise<void> {
   if (args.has('--test-notify')) {
-    await notify('[테스트] CGV 알림', '이 알림이 보이면 설정 완료');
+    await notify(`[테스트] ${cinema.name} 알림`, '이 알림이 보이면 설정 완료');
     await sleep(500);
     process.exit(0);
   }
@@ -582,7 +524,7 @@ async function main(): Promise<void> {
   if (args.has('--test-reply')) {
     void listenTelegram((text) => onInput(text, '텔레그램'));
     await sleep(1500);
-    await notify('[테스트] CGV 답장 확인', '이 메시지에 ㅇㅇ 이라고 답장해 보세요 (2분 안에)');
+    await notify(`[테스트] ${cinema.name} 답장 확인`, '이 메시지에 ㅇㅇ 이라고 답장해 보세요 (2분 안에)');
     const got = await Promise.race([nextInput(), sleep(120_000).then(() => null)]);
     if (got) {
       log(`${got.src} 답장 받음: ${got.line}`);

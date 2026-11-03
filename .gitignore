@@ -1,6 +1,7 @@
 node_modules/
 .profile/
-.env
 skipped-seats.json
-.env.*
-!.env.example
+# 환경 파일 (텔레그램 토큰 등) — 예시만 올린다
+*.env
+.env*
+!example.env
