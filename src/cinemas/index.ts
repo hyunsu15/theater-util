@@ -3,6 +3,7 @@ import type { Cinema, CinemaId } from './types.ts';
 // 영화관 구현 목록. 쓰는 것 하나만 불러온다 (나머지 사이트 코드는 읽지도 않음)
 const loaders: Partial<Record<CinemaId, () => Promise<Cinema>>> = {
   cgv: async () => (await import('./cgv/index.ts')).cgv,
+  megabox: async () => (await import('./megabox/index.ts')).megabox,
 };
 
 export const CINEMA_IDS = Object.keys(loaders) as CinemaId[];
