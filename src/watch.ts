@@ -6,6 +6,7 @@ import {
   gotoShowtimeInPage, installHelpers, openPickerInPage, payStepInPage, pickSeatInPage, sweepInPage, switchShowtimeInPage,
   type GrabResult,
 } from './pageScripts.ts';
+import { clearSkips, describeSkips, rememberSkip, skipCount, skippedSeats } from './skipMemory.ts';
 
 const args = new Set(process.argv.slice(2));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -18,15 +19,32 @@ interface Input { line: string; src: Source }
 const inputWaiters: ((i: Input) => void)[] = [];
 // 좌석 확보 대기 중이 아닐 때 텔레그램으로 뭔가 오면 현재 상태로 답한다 (watch() 가 채운다)
 let describeStatus = (): string => '감시 준비 중';
-// '정리' 는 좌석 확보 대기 중에도 바로 처리한다 (watch() 가 채운다)
+// '정리' 는 watch() 가 채운다
 let cleanupTabs = async (): Promise<string> => '감시 준비 중이라 정리할 탭이 없습니다.';
 const CLEANUP_CMDS = ['정리', '/정리', 'clean', '/clean'];
+const MEMORY_CMDS = ['기억', '/기억', 'memory', '/memory'];
+const RESET_CMDS = ['초기화', '/초기화', 'reset', '/reset'];
+// 좌석 확보 대기 중에도 바로 처리하는 명령
+const instantCommand = (cmd: string): (() => Promise<string>) | null => {
+  if (CLEANUP_CMDS.includes(cmd)) {
+    return () => cleanupTabs().catch((e) => `탭 정리 실패: ${(e as Error).message.split('\n')[0]}`);
+  }
+  if (MEMORY_CMDS.includes(cmd)) return async () => describeSkips();
+  if (RESET_CMDS.includes(cmd)) {
+    return async () => {
+      const n = clearSkips();
+      return n ? `기억한 좌석 ${n}개를 지웠습니다 — 이제 그 좌석들도 다시 잡습니다.` : '지울 기억이 없습니다.';
+    };
+  }
+  return null;
+};
 const onInput = (raw: string, src: Source) => {
   const line = raw.trim();
   if (!line) return;
-  if (CLEANUP_CMDS.includes(line.toLowerCase())) {
-    void cleanupTabs()
-      .catch((e) => `탭 정리 실패: ${(e as Error).message.split('\n')[0]}`)
+  const run = instantCommand(line.toLowerCase());
+  if (run) {
+    void run()
+      .catch((e) => `명령 실패: ${(e as Error).message.split('\n')[0]}`)
       .then((msg) => {
         log(msg);
         if (src === '텔레그램') void replyTelegram(msg);
@@ -77,6 +95,10 @@ async function isLoggedIn(ctx: BrowserContext): Promise<boolean> {
 
 // 로그인 폼에 캡차가 있어서 사람이 직접 해야 한다. 열린 창에서 로그인할 때까지 기다린다
 async function waitForLogin(ctx: BrowserContext, page: Page): Promise<void> {
+  if (await isLoggedIn(ctx)) return;
+  // 자동 로그인이면 사이트를 한 번 열 때 토큰이 다시 발급될 수 있다
+  await page.goto('https://cgv.co.kr/', { waitUntil: 'domcontentloaded' }).catch(() => {});
+  await sleep(3000);
   if (await isLoggedIn(ctx)) return;
   await page.goto(loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
   log('열린 브라우저 창에서 CGV 로그인을 해 주세요 (자동 로그인 체크 권장)...');
@@ -129,6 +151,7 @@ async function holdLoop(target: Target, r: GrabResult): Promise<HoldAction> {
   console.log(' 열린 브라우저 창에서 결제하세요. 그 다음 콘솔이나 텔레그램에 답장:');
   console.log('   ㅇㅇ / y : 확인 (알림 중지 → 결제 탭은 두고 새 탭으로 다시 자리 잡기)');
   console.log('   r        : 결제 안 함 → 좌석 놓고 이 회차도 다시 감시');
+  console.log('   (ㅇㅇ · r 로 답한 좌석은 기억해 두고 다시 안 잡음 — 텔레그램 초기화 로 지움)');
   console.log('   q        : 종료');
   console.log('='.repeat(60) + '\n');
 
@@ -146,10 +169,15 @@ async function holdLoop(target: Target, r: GrabResult): Promise<HoldAction> {
         const next = config.afterPaid === 'stop' ? '감시를 끝냅니다.'
           : config.afterPaid === 'continue' ? '이 회차는 빼고 나머지 회차를 계속 감시합니다.'
           : '결제 탭은 그대로 두고, 새 탭으로 이 회차도 다시 자리를 잡으러 갑니다.';
-        void replyTelegram(`확인 — ${target.label} ${r.seat} 알림 중지. ${next}`);
+        if (r.seat) rememberSkip(target, r.seat, 'ㅇㅇ');
+        void replyTelegram(`확인 — ${target.label} ${r.seat} 알림 중지 (이 좌석은 기억해 두고 다시 안 잡음). ${next}`);
         return 'paid';
       }
-      if (cmd === 'r') { void replyTelegram(`${target.label} ${r.seat} 좌석을 놓고 다시 감시합니다.`); return 'resume'; }
+      if (cmd === 'r') {
+        if (r.seat) rememberSkip(target, r.seat, 'r');
+        void replyTelegram(`${target.label} ${r.seat} 좌석을 놓고 다시 감시합니다 (이 좌석은 기억해 두고 다시 안 잡음).`);
+        return 'resume';
+      }
       if (cmd === 'q') { void replyTelegram('감시를 종료합니다.'); return 'quit'; }
       const help = 'ㅇㅇ(확인) / r(좌석 놓고 다시 감시) / q(종료) 중 하나로 답해 주세요.';
       console.log(help);
@@ -234,7 +262,11 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
       const n = history.get(t.key)?.at(-1);
       return `${t.label} · 잔여 ${n ?? '-'} · ${w?.lastText ?? '-'}`;
     });
-    return [heldCount ? '좌석 확보 — 결제 대기 중' : blocked ? '좌석표 차단(429) — 잔여석 수만 확인 중' : '감시 중', ...lines].join('\n');
+    return [
+      heldCount ? '좌석 확보 — 결제 대기 중' : blocked ? '좌석표 차단(429) — 잔여석 수만 확인 중' : '감시 중',
+      ...lines,
+      `기억한 좌석 ${skipCount()}개 (기억 = 목록, 초기화 = 지우기)`,
+    ].join('\n');
   };
 
   // '정리': 감시 탭, 자리를 보고 있는 회차 탭, 결제 화면으로 보이는 탭만 남기고 나머지를 닫는다.
@@ -338,10 +370,11 @@ ${msg}`);
 
   // 단계 대기(여러 곳)만큼 제한 시간을 늘려서, 느리게 해도 시간 초과로 끊기지 않게 한다
   const stepArgs = () => ({ deadlineMs: config.stepTimeoutMs + config.stepDelayMs * 5, stepDelayMs: config.stepDelayMs });
-  const pickArgs = () => ({
+  const pickArgs = (t: Target) => ({
     rowMin: config.rowMin, rowMax: config.rowMax, colMin: config.colMin, colMax: config.colMax,
     centerRow: config.centerRow, centerCol: config.centerCol, rowWeight: config.rowWeight,
     allowPreferential: config.allowPreferential, testSeat: config.testSeat,
+    exclude: skippedSeats(t),
     ...stepArgs(),
   });
 
@@ -350,12 +383,12 @@ ${msg}`);
     await w.page.goto(scheduleUrl, { waitUntil: 'domcontentloaded' });
     if (config.pageSettleMs > 0) await sleep(config.pageSettleMs);
     const g = await w.page.evaluate(gotoShowtimeInPage, {
-      siteNo: config.siteNo, movie: config.movie, screen: config.screen, ymd: w.t.ymd, tgt: w.t.tgt, ...stepArgs(),
+      siteNo: config.siteNo, siteName: config.siteName, movie: config.movie, screen: config.screen, ymd: w.t.ymd, tgt: w.t.tgt, ...stepArgs(),
     });
     if (g.status !== 'OK') return g;
     const o = await w.page.evaluate(openPickerInPage, stepArgs());
     if (o.status !== 'OK') return o;
-    const r = await w.page.evaluate(pickSeatInPage, pickArgs());
+    const r = await w.page.evaluate(pickSeatInPage, pickArgs(w.t));
     return g.msg ? { ...r, msg: [g.msg, r.msg].filter(Boolean).join(' ') } : r;
   };
 
@@ -370,7 +403,7 @@ ${msg}`);
     if (o.status !== 'OK') return o;
     // 대상 회차 좌석표가 새로 도착할 때까지 (최대 5초) — 옛 좌석표를 읽으면 빈자리를 놓친다
     for (let i = 0; i < 50 && w.seatLoads <= before; i++) await sleep(100);
-    return w.page.evaluate(pickSeatInPage, pickArgs());
+    return w.page.evaluate(pickSeatInPage, pickArgs(w.t));
   };
 
   // 한 회차 탭에서 좌석표 확인
@@ -413,7 +446,7 @@ ${msg}`);
         if (!alerted.theater) {
           alerted.theater = true;
           await notify('CGV 극장 선택 풀림', `${w.t.label} 확인 중 극장 선택이 비어 있음
-브라우저 창에서 예매 → 극장(용산아이파크몰)을 한 번 선택해 주세요`);
+브라우저 창에서 예매 → 극장(siteNo ${config.siteNo})을 한 번 선택해 주세요`);
         }
       } else {
         alerted.theater = false;

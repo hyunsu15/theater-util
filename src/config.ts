@@ -46,6 +46,8 @@ const centerRowRaw = str('CGV_CENTER_ROW');
 
 export const config = {
   siteNo: str('CGV_SITE_NO', '0013'),
+  // 극장 이름 — 예매 주소에 siteNm 으로 같이 넘겨야 그 극장이 선택된다 (번호만으로는 안 됨)
+  siteName: str('CGV_SITE_NAME', '용산아이파크몰'),
   movie: str('CGV_MOVIE', '오디세이'),
   screen: str('CGV_SCREEN', 'IMAX'),
   targets: targetsRaw.split(',').filter((s) => s.trim()).map(parseTarget),
@@ -77,6 +79,8 @@ export const config = {
   remindMs: num('CGV_REMIND_SEC', 60) * 1000,
   // ㅇㅇ 답장 후: rewatch = 결제 탭은 두고 새 탭으로 그 회차도 다시 감시, continue = 그 회차만 빼고 계속, stop = 종료
   afterPaid: str('CGV_AFTER_PAID', 'rewatch').toLowerCase() as 'rewatch' | 'continue' | 'stop',
+  // ㅇㅇ · r 로 답한 좌석을 기억해 두는 파일 (다시 안 잡음)
+  skipFile: path.resolve(str('CGV_SKIP_FILE', './skipped-seats.json')),
 
   browserChannel: str('CGV_BROWSER_CHANNEL', 'msedge'),
   browserPath: str('CGV_BROWSER_PATH'),
@@ -91,5 +95,7 @@ export const config = {
 
 export type Config = typeof config;
 
-export const scheduleUrl = `https://cgv.co.kr/cnm/movieBook/cinema?siteNo=${config.siteNo}`;
+export const scheduleUrl =
+  `https://cgv.co.kr/cnm/movieBook/cinema?siteNo=${config.siteNo}` +
+  (config.siteName ? `&siteNm=${encodeURIComponent(config.siteName)}` : '');
 export const loginUrl = 'https://cgv.co.kr/mem/login';

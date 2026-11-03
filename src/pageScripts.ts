@@ -23,6 +23,7 @@ export interface StepArgs {
 
 export interface ShowtimeArgs extends StepArgs {
   siteNo: string;
+  siteName: string; // 예매 화면에서 골라야 할 극장 이름 (예: 여의도)
   movie: string;
   screen: string;
   ymd: string;
@@ -44,6 +45,7 @@ export interface PickArgs extends StepArgs {
   rowWeight: number;
   allowPreferential: boolean;
   testSeat: string;
+  exclude: string[]; // 기억해 둔(ㅇㅇ · r 로 답한) 좌석 — 잡지 않는다
 }
 
 export type GrabStatus = 'OK' | 'HELD' | 'NOZ' | 'SOLDOUT' | 'LOST' | 'PARTIAL' | 'NOTHEATER' | 'NOLOGIN' | 'ERR';
@@ -144,6 +146,51 @@ export async function gotoShowtimeInPage(a: ShowtimeArgs): Promise<GrabResult> {
   if (location.pathname.includes('/mem/login')) return R('NOLOGIN');
   if (!location.pathname.includes('movieBook')) return R('ERR', { msg: `wrongpage ${location.pathname}` });
 
+  // 극장 선택 — 주소의 siteNo 만으로는 안 바뀌고, 서버에 기억된 극장(예: 용산)이 그대로 뜬다.
+  // 위쪽 극장 탭이 이미 그 극장이면 넘어가고, 아니면 사람처럼 극장 검색창에서 골라 준다
+  if (a.siteName) {
+    const tabs = () => [...document.querySelectorAll<HTMLButtonElement>('button[class*=roundtab_tabTitle]')];
+    const isActive = () => tabs().some((b) => /tabTitleActive/.test(b.className) && T(b) === a.siteName);
+    if (!(await until(() => tabs().length > 0 || noTheater(), 40, 100, DL))) return R('ERR', { msg: '극장 탭 없음' });
+    // 새로고침하면 다시 원래 극장으로 돌아가므로 들어갈 때마다 고른다. 자주가는 CGV 탭에 있으면 그게 제일 빠르다
+    const chip = tabs().find((b) => T(b) === a.siteName);
+    if (!isActive() && chip) {
+      chip.click();
+      await until(isActive, 30, 100, DL);
+    }
+    if (!isActive()) {
+      // 극장 검색창 열기 — '+' 버튼 또는 '자주가는 CGV 목록 수정'
+      const opener = H.buttons().find((b) => /^\+$|추가/.test(T(b) + (b.getAttribute('aria-label') ?? '')) && H.vis(b))
+        ?? H.buttons().find((b) => T(b) === '자주가는CGV목록수정');
+      if (!opener) return R('ERR', { msg: '극장 검색 버튼 없음' });
+      opener.click();
+      const input = await until(
+        () => [...document.querySelectorAll<HTMLInputElement>('.cgv-modal.active input[placeholder*=극장명]')][0],
+        30, 100, DL,
+      );
+      if (!input) return R('ERR', { msg: '극장 검색창 안 열림' });
+      // React 가 값을 알아채도록 네이티브 setter 로 넣고 input 이벤트를 쏜다
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, a.siteName);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      await H.sl(150);
+      input.closest('.cgv-modal')?.querySelector<HTMLButtonElement>('button.btn-sch')?.click();
+      // 검색 결과는 지역 목록 아래에 그려져 화면 밖일 수 있다 — 크기만 있으면 누를 수 있다
+      const pick = await until(() => {
+        const bs = [...document.querySelectorAll<HTMLButtonElement>('.cgv-modal.active button')]
+          .filter((b) => T(b) === a.siteName && b.getBoundingClientRect().width > 0);
+        return bs[bs.length - 1];
+      }, 30, 100, DL);
+      if (!pick) return R('ERR', { msg: `극장 검색 결과에 ${a.siteName} 없음` });
+      pick.click();
+      // 확인 버튼이 뜨는 경우(극장 선택 창이 아직 열려 있을 때)만 누른다
+      await H.sl(300);
+      const ok = [...document.querySelectorAll<HTMLButtonElement>('.cgv-modal.active button')].find((b) => T(b) === '확인' && H.vis(b));
+      if (ok) ok.click();
+      if (!(await until(isActive, 40, 100, DL))) return R('ERR', { msg: `극장 ${a.siteName} 선택 실패` });
+      await pause();
+    }
+  }
+
   // 이 날짜의 회차 목록 — 아코디언이 직전 날짜 것을 잠시 보여주는 함정을 걸러내는 데 쓴다
   let exp = '';
   try {
@@ -176,9 +223,11 @@ export async function gotoShowtimeInPage(a: ShowtimeArgs): Promise<GrabResult> {
   await pause();
 
   // 영화·상영관 블록 — 회차 구성이 API 와 똑같을 때만 인정
+  // T() 는 띄어쓰기를 지우므로 영화 제목도 똑같이 지우고 비교한다 ('진격의 거인' → '진격의거인')
+  const mv = a.movie.replace(/\s+/g, '');
   const findWrap = (): HTMLButtonElement[] | null => {
     for (const ac of document.querySelectorAll('[class*=accordion_container]')) {
-      if (!T(ac).includes(a.movie)) continue;
+      if (!T(ac).includes(mv)) continue;
       for (const w of ac.querySelectorAll('[class*=screenInfo_contentWrap]')) {
         if (!T(w).toUpperCase().includes(a.screen.toUpperCase())) continue;
         const bs = [...w.querySelectorAll<HTMLButtonElement>('button[class*=screenInfo_timeLink]')];
@@ -188,7 +237,17 @@ export async function gotoShowtimeInPage(a: ShowtimeArgs): Promise<GrabResult> {
     }
     return null;
   };
-  if (!(await until(findWrap, 60, 100, DL))) return noTheater() ? R('NOTHEATER') : R('ERR', { msg: 'no screen block' });
+  if (!(await until(findWrap, 60, 100, DL))) {
+    if (noTheater()) return R('NOTHEATER');
+    // 무엇을 봤는지 같이 남긴다 — 영화 블록 / 상영관 블록 / 그 안의 회차 구성 vs API 회차 구성
+    const seen = [...document.querySelectorAll('[class*=accordion_container]')]
+      .filter((ac) => T(ac).includes(mv))
+      .map((ac) => `${T(ac).slice(0, 15)}{${[...ac.querySelectorAll('[class*=screenInfo_contentWrap]')]
+        .map((w) => `${T(w).slice(0, 10)}:${[...w.querySelectorAll('button[class*=screenInfo_timeLink]')].map((b) => T(b).slice(0, 5).replace(':', '')).sort().join(',')}`)
+        .join(' / ')}}`);
+    const acs = document.querySelectorAll('[class*=accordion_container]').length;
+    return R('ERR', { msg: `no screen block · API ${exp} · 영화블록 ${acs}개 중 ${seen.length}개 일치 ${seen.join(' ; ')}` });
+  }
 
   // 회차 버튼 — 막 로드된 페이지는 잠깐 전부 매진처럼 보이므로 한 번에 판단하지 않는다
   const enabled = (b: Element) => b.getAttribute('aria-disabled') !== 'true';
@@ -318,7 +377,7 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
   for (const b of free) {
     const k = T(b);
     const m = /^([A-Z])(\d+)$/.exec(k);
-    if (!m) continue;
+    if (!m || a.exclude.includes(k)) continue;
     if (a.testSeat) {
       if (k === a.testSeat) cand.push({ b, k, s: 0 });
       continue;
@@ -335,8 +394,8 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
     let near = '';
     let best = Infinity;
     for (const b of free) {
-      const m = /^([A-Z])(d+)$/.exec(T(b));
-      if (!m || /seatPreferential/.test(b.className)) continue;
+      const m = /^([A-Z])(\d+)$/.exec(T(b));
+      if (!m || /seatPreferential/.test(b.className) || a.exclude.includes(m[0])) continue;
       const s = Math.hypot((m[1].charCodeAt(0) - 65 - a.centerRow) * a.rowWeight, Number(m[2]) - a.centerCol);
       if (s < best) { best = s; near = m[0]; }
     }
@@ -349,7 +408,14 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
   const ok = await until(() => [...document.querySelectorAll<HTMLElement>('button,a,[role=button]')].find((b) => T(b) === '확인' && vis(b)), 4, 80, DL);
   ok?.click();
   const done = await until(() => buttons().find((b) => T(b) === '선택완료' && vis(b) && !b.disabled), 25, 80, DL);
-  if (!done) return R('PARTIAL', { seat: c.k, msg: 'no 선택완료' });
+  if (!done) {
+    // 왜 막혔는지 남긴다 — 좌석이 선택됐는지, 선택완료 상태, 떠 있는 안내 문구(누가 먼저 잡았을 때 등)
+    const sel = /seatMap_active/.test(c.b.className) ? '선택됨' : '선택 안 됨';
+    const btn = buttons().find((b) => T(b) === '선택완료');
+    const note = [...document.querySelectorAll('[class*=toast],[class*=Toast],[class*=alert],[role=alert],[role=dialog]')]
+      .filter(vis).map((e) => T(e).slice(0, 60)).filter((x) => x && !x.includes('screen')).slice(0, 2).join(' / ');
+    return R('PARTIAL', { seat: c.k, msg: `no 선택완료 · ${sel} · 버튼 ${btn ? (btn.disabled ? '꺼짐' : '숨김') : '없음'}${note ? ` · ${note}` : ''}` });
+  }
   done.click();
   const pay = await until(() => buttons().find((b) => /^[1-9][\d,]*원결제하기$/.test(T(b)) && vis(b)), 40, 100, DL);
   if (!pay) {

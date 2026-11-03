@@ -76,7 +76,7 @@ export async function listenTelegram(onText: (text: string) => void): Promise<vo
     const last = j.result?.at(-1)?.update_id;
     if (typeof last === 'number') offset = last + 1;
   } catch { /* 아래 루프에서 다시 시도 */ }
-  console.log(`[${ts()}] 텔레그램 명령 수신 시작 (ㅇㅇ / r / q / 상태 / 정리)`);
+  console.log(`[${ts()}] 텔레그램 명령 수신 시작 (ㅇㅇ / r / q / 상태 / 정리 / 기억 / 초기화)`);
   for (;;) {
     try {
       const res = await fetch(api('getUpdates', `?offset=${offset}&timeout=25`), { signal: AbortSignal.timeout(35_000) });

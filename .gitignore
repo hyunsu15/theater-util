@@ -1,3 +1,6 @@
 node_modules/
 .profile/
 .env
+skipped-seats.json
+.env.*
+!.env.example
