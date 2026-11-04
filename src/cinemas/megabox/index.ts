@@ -74,8 +74,7 @@ export const megabox: Cinema = {
   id: 'megabox',
   name: '메가박스',
   homeUrl: `${ORIGIN}/`,
-  // 단독 로그인 페이지. 예매 중에는 같은 폼이 #layer_login_select 레이어로 뜬다
-  loginUrl: `${ORIGIN}/login`,
+  // loginUrl 없음 — 홈 화면 위쪽 '로그인' 버튼(레이어)으로 직접 로그인한다
   scheduleUrl,
 
   async isLoggedIn(ctx) {

@@ -99,8 +99,12 @@ async function waitForLogin(ctx: BrowserContext, page: Page): Promise<void> {
   await page.goto(cinema.homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
   await sleep(3000);
   if (await isLoggedIn(ctx)) return;
-  await page.goto(cinema.loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
-  log(`열린 브라우저 창에서 ${cinema.name} 로그인을 해 주세요 (자동 로그인 체크 권장)...`);
+  if (cinema.loginUrl) {
+    await page.goto(cinema.loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
+    log(`열린 브라우저 창에서 ${cinema.name} 로그인을 해 주세요 (자동 로그인 체크 권장)...`);
+  } else {
+    log(`열린 브라우저 창(${cinema.name} 홈)에서 위쪽 '로그인' 버튼을 눌러 로그인해 주세요...`);
+  }
   while (!(await isLoggedIn(ctx))) await sleep(3000);
   log('로그인 확인됨');
 }

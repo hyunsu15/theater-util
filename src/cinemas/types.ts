@@ -42,7 +42,8 @@ export interface Cinema {
   id: CinemaId;
   name: string; // 알림·로그에 쓰는 이름 (CGV / 롯데시네마 / 메가박스)
   homeUrl: string; // 자동 로그인 토큰을 다시 받으려고 한 번 여는 곳
-  loginUrl: string;
+  // 로그인 페이지. 비워 두면 홈 화면에 둔 채 사이트의 '로그인' 버튼으로 로그인하게 한다
+  loginUrl?: string;
   // 감시 탭·회차 탭이 처음 여는 예매(스케줄) 페이지
   scheduleUrl: string;
 
