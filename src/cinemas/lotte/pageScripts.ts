@@ -222,6 +222,8 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
     if (!(await until(() => cnt() === '1', 20, 50, DL))) return R('ERR', { msg: `성인 1 안 됨 (${cnt()}) ${alertText()}` });
   }
   const c = cands[0];
+  // 사이트는 마우스를 올렸을 때(mouseover) 붙는 'over' 좌석만 클릭으로 고른다 — 올리지 않고 누르면 아무 일도 없다
+  c.seat.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
   c.seat.click();
   if (!(await until(() => c.seat.classList.contains('on'), 20, 50, DL))) {
     const note = alertText();

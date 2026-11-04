@@ -107,14 +107,18 @@ async function waitForLogin(ctx: BrowserContext, page: Page): Promise<void> {
 
 type HoldAction = 'paid' | 'resume' | 'quit';
 
-// 좌석을 잡은 뒤: 사용자가 콘솔에 답할 때까지 알림을 반복한다
-async function holdLoop(target: Target, r: GrabResult): Promise<HoldAction> {
-  const title = `${cinema.name} 좌석 확보! ${r.seat} · ${target.label}`;
+// 좌석을 잡은 뒤: 사용자가 콘솔에 답할 때까지 알림을 반복한다.
+// atPayment = 결제 화면까지 갔는지. 못 갔으면(PARTIAL 등) 잡혔는지 모르니 '확인 필요' 로 알린다
+async function holdLoop(target: Target, r: GrabResult, atPayment: boolean): Promise<HoldAction> {
+  const held = r.status === 'HELD' && atPayment;
+  const title = held
+    ? `${cinema.name} 좌석 확보! ${r.seat} · ${target.label}`
+    : `${cinema.name} 좌석 잡다 멈춤 — 확인 필요 ${r.seat} · ${target.label}`;
   const body = [
     `좌석: ${r.seat}`,
     `시간: ${target.label}`,
     `상영: ${config.movie} ${config.screen}${r.price ? ` · ${r.price}` : ''}`,
-    '결제화면 대기중 — 바로 결제하세요',
+    held ? '결제화면 대기중 — 바로 결제하세요' : `결제화면까지 못 감 — 브라우저 창에서 직접 확인하세요${r.msg ? ` (${r.msg})` : ''}`,
   ].join('\n');
   console.log('\n' + '='.repeat(60));
   console.log(` ${title}`);
@@ -145,8 +149,9 @@ async function holdLoop(target: Target, r: GrabResult): Promise<HoldAction> {
         return 'paid';
       }
       if (cmd === 'r') {
-        if (r.seat) rememberSkip(target, r.seat, 'r');
-        void replyTelegram(`${target.label} ${r.seat} 좌석을 놓고 다시 감시합니다 (이 좌석은 기억해 두고 다시 안 잡음).`);
+        // 확보까지 못 간 좌석은 기억하지 않는다 — 다음에 다시 잡을 수 있게
+        if (r.seat && held) rememberSkip(target, r.seat, 'r');
+        void replyTelegram(`${target.label} ${r.seat} 좌석을 놓고 다시 감시합니다${held ? ' (이 좌석은 기억해 두고 다시 안 잡음)' : ''}.`);
         return 'resume';
       }
       if (cmd === 'q') { void replyTelegram('감시를 종료합니다.'); return 'quit'; }
@@ -312,8 +317,9 @@ ${msg}`);
     if (stopped) { await cinema.releaseSeat(w.page); return; }
     try {
       await w.page.bringToFront().catch(() => {});
-      if (!(await cinema.goToPayment(w.page))) log(`결제화면 진입 실패 (${r.status} ${r.seat}). 브라우저 창에서 직접 확인하세요.`);
-      const action = await holdLoop(w.t, r);
+      const atPayment = await cinema.goToPayment(w.page);
+      if (!atPayment) log(`결제화면 진입 실패 (${r.status} ${r.seat}). 브라우저 창에서 직접 확인하세요.`);
+      const action = await holdLoop(w.t, r, atPayment);
       if (action === 'quit') { stopped = true; return; }
       if (action === 'paid') {
         if (config.afterPaid === 'stop') { log('확인 — 종료합니다.'); stopped = true; return; }
