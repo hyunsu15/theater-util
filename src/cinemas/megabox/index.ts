@@ -110,5 +110,6 @@ export const megabox: Cinema = {
     run: refreshParked,
   },
   goToPayment,
+  isAtPayment: async (page) => (await page.evaluate(payStateInPage).catch(() => 'none')) === 'pay',
   releaseSeat,
 };

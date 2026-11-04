@@ -72,6 +72,9 @@ export interface Cinema {
 
   // HELD 이후 결제 화면까지 넘어간다. 도착하면 true
   goToPayment(page: Page): Promise<boolean>;
+  // 결제 화면(선점됨)이 떠 있는지 — 있으면 '확인 필요' 로 멈춘 뒤에도 지켜보다가,
+  // 사람이 리캡차 등을 풀고 넘어가면 '확보' 로 바꿔 알린다
+  isAtPayment?(page: Page): Promise<boolean>;
   // 잡은 좌석을 놓아준다 (r 답장)
   releaseSeat(page: Page): Promise<void>;
 }

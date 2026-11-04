@@ -113,32 +113,49 @@ type HoldAction = 'paid' | 'resume' | 'quit';
 
 // 좌석을 잡은 뒤: 사용자가 콘솔에 답할 때까지 알림을 반복한다.
 // atPayment = 결제 화면까지 갔는지. 못 갔으면(PARTIAL 등) 잡혔는지 모르니 '확인 필요' 로 알린다
-async function holdLoop(target: Target, r: GrabResult, atPayment: boolean): Promise<HoldAction> {
-  const held = r.status === 'HELD' && atPayment;
-  const title = held
+async function holdLoop(page: Page, target: Target, r: GrabResult, atPayment: boolean): Promise<HoldAction> {
+  let held = r.status === 'HELD' && atPayment;
+  const title = () => held
     ? `${cinema.name} 좌석 확보! ${r.seat} · ${target.label}`
     : `${cinema.name} 좌석 잡다 멈춤 — 확인 필요 ${r.seat} · ${target.label}`;
-  const body = [
+  const body = () => [
     `좌석: ${r.seat}`,
     `시간: ${target.label}`,
     `상영: ${config.movie} ${config.screen}${r.price ? ` · ${r.price}` : ''}`,
     held ? '결제화면 대기중 — 바로 결제하세요' : `결제화면까지 못 감 — 브라우저 창에서 직접 확인하세요${r.msg ? ` (${r.msg})` : ''}`,
   ].join('\n');
-  console.log('\n' + '='.repeat(60));
-  console.log(` ${title}`);
-  console.log(body.split('\n').map((l) => '   ' + l).join('\n'));
-  console.log(' 열린 브라우저 창에서 결제하세요. 그 다음 콘솔이나 텔레그램에 답장:');
-  console.log('   ㅇㅇ / y : 확인 (알림 중지 → 결제 탭은 두고 새 탭으로 다시 자리 잡기)');
-  console.log('   r        : 결제 안 함 → 좌석 놓고 이 회차도 다시 감시');
-  console.log('   (ㅇㅇ · r 로 답한 좌석은 기억해 두고 다시 안 잡음 — 텔레그램 초기화 로 지움)');
-  console.log('   q        : 종료');
-  console.log('='.repeat(60) + '\n');
-
-  await notify(title, `${body}
+  const announce = async () => {
+    console.log('\n' + '='.repeat(60));
+    console.log(` ${title()}`);
+    console.log(body().split('\n').map((l) => '   ' + l).join('\n'));
+    console.log(' 열린 브라우저 창에서 결제하세요. 그 다음 콘솔이나 텔레그램에 답장:');
+    console.log('   ㅇㅇ / y : 확인 (알림 중지 → 결제 탭은 두고 새 탭으로 다시 자리 잡기)');
+    console.log('   r        : 결제 안 함 → 좌석 놓고 이 회차도 다시 감시');
+    console.log('   (ㅇㅇ · r 로 답한 좌석은 기억해 두고 다시 안 잡음 — 텔레그램 초기화 로 지움)');
+    console.log('   q        : 종료');
+    console.log('='.repeat(60) + '\n');
+    await notify(title(), `${body()}
 텔레그램에 ㅇㅇ 답장하면 알림 중지 · r = 좌석 놓기 · q = 종료`);
-  const reminder = `${body}
-(응답 대기중 — 텔레그램에 ㅇㅇ 답장하면 알림 중지 · r = 좌석 놓기 · q = 종료)`;
-  const timer = setInterval(() => void notify(title, reminder), config.remindMs);
+  };
+
+  await announce();
+  const timer = setInterval(() => void notify(title(), `${body()}
+(응답 대기중 — 텔레그램에 ㅇㅇ 답장하면 알림 중지 · r = 좌석 놓기 · q = 종료)`), config.remindMs);
+  // 결제화면까지 못 갔으면 계속 지켜본다 — 사람이 브라우저에서 리캡차 등을 풀고 넘어가면 '확보' 로 다시 알린다
+  let checking = false;
+  const watcher = held || !cinema.isAtPayment ? undefined : setInterval(async () => {
+    if (held || checking) return;
+    checking = true;
+    try {
+      if (await cinema.isAtPayment!(page)) {
+        held = true;
+        log(`결제화면 확인 — ${r.seat} 선점됨`);
+        await announce();
+      }
+    } finally {
+      checking = false;
+    }
+  }, 1500);
   try {
     for (;;) {
       const { line, src } = await nextInput();
@@ -165,6 +182,7 @@ async function holdLoop(target: Target, r: GrabResult, atPayment: boolean): Prom
     }
   } finally {
     clearInterval(timer);
+    clearInterval(watcher);
   }
 }
 
@@ -321,9 +339,10 @@ ${msg}`);
     if (stopped) { await cinema.releaseSeat(w.page); return; }
     try {
       await w.page.bringToFront().catch(() => {});
-      const atPayment = await cinema.goToPayment(w.page);
+      // HELD 가 아니면 결제화면으로 넘어갈 수 없으니 기다리지 않고 바로 알린다 (넘어가면 holdLoop 가 다시 알림)
+      const atPayment = r.status === 'HELD' && await cinema.goToPayment(w.page);
       if (!atPayment) log(`결제화면 진입 실패 (${r.status} ${r.seat}). 브라우저 창에서 직접 확인하세요.`);
-      const action = await holdLoop(w.t, r, atPayment);
+      const action = await holdLoop(w.page, w.t, r, atPayment);
       if (action === 'quit') { stopped = true; return; }
       if (action === 'paid') {
         if (config.afterPaid === 'stop') { log('확인 — 종료합니다.'); stopped = true; return; }

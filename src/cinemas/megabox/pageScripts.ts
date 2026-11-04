@@ -162,12 +162,15 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
   next.click();
 
   // 결과 기다리기: 결제 화면(선점 완료) / 로그인 창 / 이미 팔린 자리 / 리캡차 / 안내창
+  // 봇이 누른 '다음' 은 사이트가 받아 주지 않는 때가 많다 (사람이 누르면 바로 넘어감).
+  // 그래서 오래 기다리지 않고 좌석을 골라 둔 채 알린다 — 사람이 '다음' 을 누르면 watch.ts 가 결제 화면을 보고 '확보' 로 다시 알린다
+  const payDL = Math.min(DL, Date.now() + 4000);
   const notes: string[] = [];
   const confirmed = new Set<Element>();
   const lostRe = /이미|선점|판매가\s*진행|다른\s*고객|already/i;
   for (;;) {
-    if (Date.now() > DL) {
-      return R('PARTIAL', { seat: c.k, msg: `결제 화면 안 뜸${notes.length ? ` · ${notes.join(' / ')}` : ''}` });
+    if (Date.now() > payDL) {
+      return R('PARTIAL', { seat: c.k, msg: `좌석 골라 둠 — 브라우저 창에서 '다음' 을 직접 눌러 주세요${notes.length ? ` · ${notes.join(' / ')}` : ''}` });
     }
     const pd = doc('framePayBooking');
     if (shown('bokdMPayBooking') && pd?.querySelector<HTMLInputElement>('#prepareYn')?.value === 'Y') {
@@ -194,9 +197,12 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
       notes.push(txt.slice(0, 60));
       p.querySelector<HTMLElement>('.confirm')?.click();
     }
-    // 보이지 않는 리캡차가 문제를 내면 사람이 풀어야 한다 (자리는 아직 안 잡힘)
-    const rc = [...(sd()?.querySelectorAll<HTMLIFrameElement>('iframe[src*="recaptcha"][src*="bframe"]') ?? [])].some(has);
-    if (rc) return R('PARTIAL', { seat: c.k, msg: '리캡차 확인 창 — 브라우저에서 직접 풀고 다음을 눌러 주세요' });
+    // 보이지 않는 리캡차가 문제를 내면 사람이 풀어야 한다 (자리는 아직 안 잡힘).
+    // 문제 창(bframe)은 평소에도 화면 밖(top:-10000px, visibility:hidden)에 깔려 있다 — 실제로 떠 있을 때만 본다.
+    // 문제 없이 통과하면 결제 화면까지 10~20초 걸리기도 하니 그동안은 그냥 기다린다
+    const rc = [...(sd()?.querySelectorAll<HTMLIFrameElement>('iframe[src*="recaptcha"][src*="bframe"]') ?? [])]
+      .some((f) => has(f) && getComputedStyle(f).visibility === 'visible' && f.getBoundingClientRect().bottom > 0);
+    if (rc) return R('PARTIAL', { seat: c.k, msg: '리캡차 — 브라우저에서 직접 풀면 결제화면에서 선점됩니다 (안 넘어가면 다음을 한 번 더)' });
     await H.sl(100);
   }
 }
