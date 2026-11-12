@@ -34,14 +34,19 @@ const sameShow = (e: SkipEntry, t: Target) =>
 // 이 회차에서 잡지 말아야 할 좌석들
 export const skippedSeats = (t: Target): string[] => (entries = load()).filter((e) => sameShow(e, t)).map((e) => e.seat);
 
-export function rememberSkip(t: Target, seat: string, reason: SkipEntry['reason']): void {
+// seats = 'H22' 또는 여러 자리 'H21,H22' — 한 자리씩 따로 기억한다
+export function rememberSkip(t: Target, seats: string, reason: SkipEntry['reason']): void {
   entries = load();
-  if (entries.some((e) => sameShow(e, t) && e.seat === seat)) return;
-  entries.push({
-    cinema: config.cinema, site: config.siteNo, ymd: t.ymd, tgt: t.tgt, screen: config.screen, movie: config.movie,
-    seat, reason, savedAt: new Date().toISOString(),
-  });
-  save();
+  let added = false;
+  for (const seat of seats.split(',').map((s) => s.trim()).filter(Boolean)) {
+    if (entries.some((e) => sameShow(e, t) && e.seat === seat)) continue;
+    entries.push({
+      cinema: config.cinema, site: config.siteNo, ymd: t.ymd, tgt: t.tgt, screen: config.screen, movie: config.movie,
+      seat, reason, savedAt: new Date().toISOString(),
+    });
+    added = true;
+  }
+  if (added) save();
 }
 
 export function clearSkips(): number {

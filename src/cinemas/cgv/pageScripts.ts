@@ -33,6 +33,10 @@ export interface SwitchArgs extends StepArgs {
   toOther: boolean; // true = 대상이 아닌 아무 회차로, false = 대상 회차로
 }
 
+export interface PickerArgs extends StepArgs {
+  people: number; // 일반 인원
+}
+
 export interface PickArgs extends StepArgs, SeatRule {}
 
 // ── 잔여석 수 ──────────────────────────────────────────
@@ -40,6 +44,8 @@ export interface PickArgs extends StepArgs, SeatRule {}
 export async function sweepInPage({ siteNo, movie, screen, days }: SweepArgs): Promise<SweepResult> {
   const counts: Record<string, number> = {};
   let err = 0;
+  // 띄어쓰기는 빼고 비교한다 ('진격의 거인' = '진격의거인') — 좌석 진입(gotoShowtimeInPage)과 같은 기준
+  const mv = movie.replace(/\s+/g, '');
   for (const ymd of days) {
     try {
       const res = await fetch(
@@ -49,7 +55,7 @@ export async function sweepInPage({ siteNo, movie, screen, days }: SweepArgs): P
       if (res.status !== 200) { err++; continue; }
       const j = await res.json();
       for (const r of j.data || []) {
-        if (!JSON.stringify(r).includes(movie)) continue;
+        if (!JSON.stringify(r).replace(/\s+/g, '').includes(mv)) continue;
         if (!String(r.scnsNm || '').toUpperCase().includes(screen.toUpperCase())) continue;
         counts[`${ymd}_${r.scnsrtTm}`] = Number(r.frSeatCnt);
       }
@@ -128,7 +134,8 @@ export async function gotoShowtimeInPage(a: ShowtimeArgs): Promise<GrabResult> {
     if (res.status !== 200) return R('ERR', { msg: `schedule HTTP ${res.status}` });
     const j = await res.json();
     exp = (j.data || [])
-      .filter((r: any) => JSON.stringify(r).includes(a.movie) && String(r.scnsNm || '').toUpperCase().includes(a.screen.toUpperCase()))
+      .filter((r: any) => JSON.stringify(r).replace(/\s+/g, '').includes(a.movie.replace(/\s+/g, ''))
+        && String(r.scnsNm || '').toUpperCase().includes(a.screen.toUpperCase()))
       .map((r: any) => r.scnsrtTm)
       .sort()
       .join(',');
@@ -227,20 +234,21 @@ export async function switchShowtimeInPage(a: SwitchArgs): Promise<GrabResult> {
   return R('OK', { msg: label });
 }
 
-// ── 2) 인원 (일반 1) → 좌석 선택 화면 열기 → 그 안에서 인원 다시 적용 ──
+// ── 2) 인원 (일반 N) → 좌석 선택 화면 열기 → 그 안에서 인원 다시 적용 ──
 
-export async function openPickerInPage(a: StepArgs): Promise<GrabResult> {
+export async function openPickerInPage(a: PickerArgs): Promise<GrabResult> {
   const H = (window as unknown as MwWindow).__mw;
   const { T, fire, until, vis, buttons } = H;
   const t0 = Date.now();
   const DL = t0 + a.deadlineMs;
   const R = (status: GrabStatus, extra: Partial<GrabResult> = {}): GrabResult => ({ status, ms: Date.now() - t0, ...extra });
   const pause = () => (a.stepDelayMs > 0 ? H.sl(a.stepDelayMs) : Promise.resolve());
+  const N = String(a.people || 1);
 
   if (location.pathname.includes('/mem/login')) return R('NOLOGIN');
   const one = await until(() => {
     const w = [...document.querySelectorAll('[class*=numberChoice_NumberWrap]')].find((x) => T(x).startsWith('일반'));
-    return w ? [...w.querySelectorAll('button')].find((b) => T(b) === '1') : null;
+    return w ? [...w.querySelectorAll('button')].find((b) => T(b) === N) : null;
   }, 30, 100, DL);
   if (one && one.getAttribute('aria-pressed') !== 'true') fire(one);
   await H.sl(150);
@@ -250,22 +258,24 @@ export async function openPickerInPage(a: StepArgs): Promise<GrabResult> {
   fire(sel);
 
   // 바깥에서 고른 인원이 좌석 화면으로 넘어오지 않는다.
-  // '인원선택(1)' 은 값이 바뀌어야만 반영되므로 1 → 해제 → 1 순서로 누른다
+  // '인원선택(N)' 은 값이 바뀌어야만 반영되므로 N → 해제 → N 순서로 누른다
   const lab = () => buttons().find((b) => T(b) === '인원변경' && vis(b));
   const ch = await until(lab, 40, 100, DL);
   if (!ch) return R('ERR', { msg: 'no 인원변경' });
-  if (!T(ch.parentElement).includes('일반1')) {
+  const applied = (c: Element | undefined) => !!c && new RegExp(`일반${N}(?!\\d)`).test(T(c.parentElement));
+  if (!applied(ch)) {
     ch.click();
     const ap = await until(() => buttons().find((b) => /^인원선택\(\d\)$/.test(T(b)) && vis(b)), 30, 100, DL);
     if (!ap) return R('ERR', { msg: 'no 인원선택' });
     let sheet: Element | null = ap.parentElement;
-    while (sheet && ![...sheet.querySelectorAll('button')].some((b) => T(b) === '1')) sheet = sheet.parentElement;
-    const o1 = () => [...(sheet?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => T(b) === '1' && vis(b));
-    if (T(ap) === '인원선택(1)') { o1()?.click(); await until(() => T(ap) === '인원선택(0)', 20, 50, DL); }
-    if (T(ap) !== '인원선택(1)') { o1()?.click(); await until(() => T(ap) === '인원선택(1)', 20, 50, DL); }
+    while (sheet && ![...sheet.querySelectorAll('button')].some((b) => T(b) === N)) sheet = sheet.parentElement;
+    const oN = () => [...(sheet?.querySelectorAll<HTMLButtonElement>('button') ?? [])].find((b) => T(b) === N && vis(b));
+    const want = `인원선택(${N})`;
+    if (T(ap) === want) { oN()?.click(); await until(() => T(ap) === '인원선택(0)', 20, 50, DL); }
+    if (T(ap) !== want) { oN()?.click(); await until(() => T(ap) === want, 20, 50, DL); }
     ap.click();
-    if (!(await until(() => { const c = lab(); return c && T(c.parentElement).includes('일반1'); }, 30, 100, DL))) {
-      return R('ERR', { msg: '인원 적용 실패' });
+    if (!(await until(() => applied(lab()), 30, 100, DL))) {
+      return R('ERR', { msg: `인원 ${N}명 적용 실패` });
     }
   }
   await pause();
@@ -299,22 +309,29 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
   }
   const free = Object.values(byLabel).map((o) => o.b).filter((b) => !/seatDisabled/.test(b.className));
 
-  // 명당 순서: 중심(열 알파벳 중앙, 번호 중앙)에 가까운 좌석부터 (공통 규칙)
+  // 명당 순서: 중심(열 알파벳 중앙, 번호 중앙)에 가까운 좌석(인원이 여럿이면 붙은 자리 묶음)부터 (공통 규칙)
   const { cands: cand, near } = H.rankSeats(
-    free.map((b) => ({ seat: b, k: T(b), pref: /seatPreferential/.test(b.className) })),
+    free.map((b) => {
+      const r = b.getBoundingClientRect();
+      return { seat: b, k: T(b), pref: /seatPreferential/.test(b.className), x: r.left, w: r.width };
+    }),
     a,
   );
   if (!cand.length) return R('NOZ', { free: free.length, near });
 
   // 좌석 클릭 → (장애인석이면 확인) → 선택완료 — 이 구간은 남이 채 가지 않게 쉬지 않는다
   const c = cand[0];
-  c.seat.click();
-  const ok = await until(() => [...document.querySelectorAll<HTMLElement>('button,a,[role=button]')].find((b) => T(b) === '확인' && vis(b)), 4, 80, DL);
-  ok?.click();
+  const isOn = (b: Element) => /seatMap_active/.test(b.className);
+  for (const s of c.seats) {
+    if (isOn(s)) continue; // 앞 자리를 누를 때 사이트가 같이 골라 줬으면 그대로 둔다 (다시 누르면 풀린다)
+    s.click();
+    const ok = await until(() => [...document.querySelectorAll<HTMLElement>('button,a,[role=button]')].find((b) => T(b) === '확인' && vis(b)), 4, 80, DL);
+    ok?.click();
+  }
   const done = await until(() => buttons().find((b) => T(b) === '선택완료' && vis(b) && !b.disabled), 25, 80, DL);
   if (!done) {
     // 왜 막혔는지 남긴다 — 좌석이 선택됐는지, 선택완료 상태, 떠 있는 안내 문구(누가 먼저 잡았을 때 등)
-    const sel = /seatMap_active/.test(c.seat.className) ? '선택됨' : '선택 안 됨';
+    const sel = c.seats.map((s) => `${T(s)} ${isOn(s) ? '선택됨' : '선택 안 됨'}`).join(', ');
     const btn = buttons().find((b) => T(b) === '선택완료');
     const note = [...document.querySelectorAll('[class*=toast],[class*=Toast],[class*=alert],[role=alert],[role=dialog]')]
       .filter(vis).map((e) => T(e).slice(0, 60)).filter((x) => x && !x.includes('screen')).slice(0, 2).join(' / ');

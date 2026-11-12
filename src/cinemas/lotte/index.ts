@@ -136,6 +136,7 @@ async function releaseSeat(page: Page): Promise<void> {
 export const lotte: Cinema = {
   id: 'lotte',
   name: '롯데시네마',
+  onePerProfile: true,
   // 자동 로그인(WMEMBER_AUTH) 이면 아무 페이지나 열 때 MemberInfo 쿠키가 다시 생긴다
   homeUrl: `${ORIGIN}/NLCHS/`,
   loginUrl: `${ORIGIN}/NLCHS/Member/Login?hidUrlReferrer=${encodeURIComponent('/NLCHS/Ticketing')}`,

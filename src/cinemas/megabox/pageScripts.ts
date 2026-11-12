@@ -120,28 +120,34 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
   // 첫 진입 때 뜨는 관람등급 안내(#layer_age_alert) — 클릭을 막지는 않지만 사람이 볼 화면이라 닫아 둔다
   d.querySelector<HTMLButtonElement>('#layer_age_alert.on button.close-layer')?.click();
 
-  // 인원: 성인(TKA) 1. 좌석표를 새로 받으면 0 으로 돌아간다.
+  // 인원: 성인(TKA) N. 좌석표를 새로 받으면 0 으로 돌아간다.
   // 인원을 넣어야 혼자 남는 자리·우대석이 '선택 불가(impossible)' 로 바뀌므로 빈자리는 그 뒤에 센다
+  const want = Math.max(1, a.people || 1);
   const cell = [...d.querySelectorAll('div.seat-count div.cell')].find((c) => c.querySelector('button.now[ticketGrpCd=TKA]'));
   if (!cell) return R('ERR', { msg: '성인 인원 칸 없음' });
   const now = () => Number(T(cell.querySelector('button.now')));
-  for (let i = 0; i < 10 && now() !== 1; i++) {
-    cell.querySelector<HTMLButtonElement>(now() > 1 ? 'button.down' : 'button.up')?.click();
+  for (let i = 0; i < 12 && now() !== want; i++) {
+    cell.querySelector<HTMLButtonElement>(now() > want ? 'button.down' : 'button.up')?.click();
     // 첫 인원 선택 때 권종 안내가 뜨는 지점이 있다 — 확인
     for (const p of alerts(d)) p.querySelector<HTMLElement>('.confirm, .btn-layer-close')?.click();
   }
-  if (now() !== 1) return R('ERR', { msg: `인원 1 설정 실패 (${now()})` });
+  if (now() !== want) return R('ERR', { msg: `인원 ${want} 설정 실패 (${now()})` });
   await pause();
 
   // 빈자리 = 매진(finish)·선택불가(impossible)가 아닌 1인 좌석. 소파·커플처럼 여러 명분인 자리는 뺀다
   const seats = [...d.querySelectorAll<HTMLButtonElement>('button.seat-condition[rowNm]')];
   const free = seats.filter((b) => !b.classList.contains('finish') && !b.classList.contains('impossible') && (b.getAttribute('seatToCnt') ?? '1') === '1');
   const { cands, near } = H.rankSeats(
-    free.map((b) => ({
-      seat: b,
-      k: `${b.getAttribute('rowNm')}${b.getAttribute('seatNo')}`,
-      pref: b.getAttribute('seatClassCd') === 'DISABLED_CLS' || b.classList.contains('disabled'),
-    })),
+    free.map((b) => {
+      const r = b.getBoundingClientRect();
+      return {
+        seat: b,
+        k: `${b.getAttribute('rowNm')}${b.getAttribute('seatNo')}`,
+        pref: b.getAttribute('seatClassCd') === 'DISABLED_CLS' || b.classList.contains('disabled'),
+        x: r.left,
+        w: r.width,
+      };
+    }),
     a,
   );
   if (!cands.length) return R('NOZ', { free: free.length, near });
@@ -152,11 +158,16 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
 
   // 좌석 클릭 → 다음 — 이 구간은 남이 채 가지 않게 쉬지 않는다
   const c = cands[0];
-  c.seat.click();
-  for (const p of alerts(d)) p.querySelector<HTMLElement>('.confirm')?.click(); // 좌석 안내 문구(seatNotiMsg)
+  const isOn = (b: Element) => b.classList.contains('choice');
+  for (const s of c.seats) {
+    if (isOn(s)) continue; // 앞 자리를 누를 때 사이트가 같이 골라 줬으면 그대로 둔다 (다시 누르면 풀린다)
+    s.click();
+    for (const p of alerts(d)) p.querySelector<HTMLElement>('.confirm')?.click(); // 좌석 안내 문구(seatNotiMsg)
+  }
   const next = d.querySelector<HTMLElement>('#pageNext');
-  if (!c.seat.classList.contains('choice') || !next?.classList.contains('active')) {
-    return R('ERR', { seat: c.k, msg: `좌석 선택 안 됨 · ${c.seat.classList.contains('choice') ? '선택됨' : '선택 안 됨'} · 다음 ${next?.className ?? '없음'}` });
+  if (!c.seats.every(isOn) || !next?.classList.contains('active')) {
+    const sel = c.seats.map((s, i) => `${c.ks[i]} ${isOn(s) ? '선택됨' : '선택 안 됨'}`).join(', ');
+    return R('ERR', { seat: c.k, msg: `좌석 선택 안 됨 · ${sel} · 다음 ${next?.className ?? '없음'}` });
   }
   const price = T(d.querySelector('div.pay-area div.money em'));
   next.click();

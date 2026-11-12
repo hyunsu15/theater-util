@@ -11,7 +11,7 @@ export type GrabStatus = 'OK' | 'HELD' | 'NOZ' | 'SOLDOUT' | 'LOST' | 'PARTIAL' 
 export interface GrabResult {
   status: GrabStatus;
   ms: number;
-  seat?: string;
+  seat?: string; // H22, 여러 자리면 H21,H22
   price?: string;
   cands?: string[];
   free?: number;
@@ -34,7 +34,8 @@ export interface SeatRule {
   centerCol: number;
   rowWeight: number;
   allowPreferential: boolean;
-  testSeat: string;
+  testSeat: string; // 'A17' 또는 'A17,A18'
+  people: number; // 2 이상이면 같은 열에 붙은 자리 N개를 한 묶음으로 고른다
   exclude: string[]; // 기억해 둔(ㅇㅇ · r 로 답한) 좌석 — 잡지 않는다
 }
 
@@ -46,6 +47,8 @@ export interface Cinema {
   loginUrl?: string;
   // 감시 탭·회차 탭이 처음 여는 예매(스케줄) 페이지
   scheduleUrl: string;
+  // 한 프로필(브라우저)에서 이 영화관 환경을 하나만 돌릴 수 있는지 — 예매 상태를 쿠키 하나에 두는 사이트(롯데시네마)
+  onePerProfile?: boolean;
 
   isLoggedIn(ctx: BrowserContext): Promise<boolean>;
   // 이 영화관 사이트 주소인지 — '정리' 때 사이트 밖 탭(PG·카드사 창)을 결제 중으로 본다

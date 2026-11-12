@@ -208,27 +208,36 @@ export async function pickSeatInPage(a: PickArgs): Promise<GrabResult> {
   const free = grid.filter((b) => !/\b(completed|disabled|no_select|on)\b/.test(b.className));
   const one = free.filter((b) => !/\b(cine_couple|cine_family|related_seat|private2|private4)\b/.test(b.className));
   const { cands, near } = H.rankSeats(
-    one.map((b) => ({ seat: b, k: b.getAttribute('data-seat') || '', pref: /\bhandicapped\b/.test(b.className) })),
+    one.map((b) => {
+      const r = b.getBoundingClientRect();
+      return { seat: b, k: b.getAttribute('data-seat') || '', pref: /\bhandicapped\b/.test(b.className), x: r.left, w: r.width };
+    }),
     a,
   );
   if (a.dry) return R(cands.length ? 'OK' : 'NOZ', { free: free.length, near, cands: cands.slice(0, 5).map((x) => x.k), msg: 'dry' });
   if (!cands.length) return R('NOZ', { free: free.length, near });
 
-  // 인원 성인 1 → 좌석 → 결제하기 — 이 구간은 남이 채 가지 않게 쉬지 않는다
-  const cnt = () => T(document.querySelector('#person_10 .txt_num'));
+  // 인원 성인 N → 좌석 → 결제하기 — 이 구간은 남이 채 가지 않게 쉬지 않는다
+  const want = Math.max(1, a.people || 1);
+  const cnt = () => Number(T(document.querySelector('#person_10 .txt_num')) || 0);
   const total = () => [...document.querySelectorAll('.count_people li .txt_num')].reduce((s, e) => s + Number(T(e) || 0), 0);
-  if (total() === 0) {
-    document.querySelector<HTMLButtonElement>('#person_10 .btn_plus')?.click();
-    if (!(await until(() => cnt() === '1', 20, 50, DL))) return R('ERR', { msg: `성인 1 안 됨 (${cnt()}) ${alertText()}` });
+  for (let i = 0; i < 12 && cnt() !== want; i++) {
+    const before = cnt();
+    document.querySelector<HTMLButtonElement>(`#person_10 ${before < want ? '.btn_plus' : '.btn_minus'}`)?.click();
+    if (!(await until(() => cnt() !== before, 20, 50, DL))) break;
   }
+  if (cnt() !== want || total() !== want) return R('ERR', { msg: `성인 ${want} 안 됨 (성인 ${cnt()} · 전체 ${total()}) ${alertText()}` });
   const c = cands[0];
-  // 사이트는 마우스를 올렸을 때(mouseover) 붙는 'over' 좌석만 클릭으로 고른다 — 올리지 않고 누르면 아무 일도 없다
-  c.seat.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
-  c.seat.click();
-  if (!(await until(() => c.seat.classList.contains('on'), 20, 50, DL))) {
-    const note = alertText();
-    if (c.seat.classList.contains('completed') || /이미|판매/.test(note)) return R('LOST', { seat: c.k, msg: note });
-    return R('PARTIAL', { seat: c.k, msg: `좌석 선택 안 됨 · ${c.seat.className}${note ? ` · ${note}` : ''}` });
+  for (const s of c.seats) {
+    if (s.classList.contains('on')) continue; // 앞 자리를 누를 때 사이트가 같이 골라 줬으면 그대로 둔다
+    // 사이트는 마우스를 올렸을 때(mouseover) 붙는 'over' 좌석만 클릭으로 고른다 — 올리지 않고 누르면 아무 일도 없다
+    s.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }));
+    s.click();
+    if (!(await until(() => s.classList.contains('on'), 20, 50, DL))) {
+      const note = alertText();
+      if (s.classList.contains('completed') || /이미|판매/.test(note)) return R('LOST', { seat: c.k, msg: note });
+      return R('PARTIAL', { seat: c.k, msg: `좌석 ${s.getAttribute('data-seat')} 선택 안 됨 · ${s.className}${note ? ` · ${note}` : ''}` });
+    }
   }
   const pay = document.querySelector<HTMLAnchorElement>('#link_rpay');
   if (!pay) return R('PARTIAL', { seat: c.k, msg: 'no 결제하기' });

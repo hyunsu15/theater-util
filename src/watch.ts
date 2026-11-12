@@ -1,11 +1,18 @@
 import readline from 'node:readline';
-import { chromium, type BrowserContext, type Page } from 'playwright-core';
+import type { BrowserContext, Page } from 'playwright-core';
+import { lockProfile, openBotTabs, type BotTabs } from './browser.ts';
 import { loadCinema } from './cinemas/index.ts';
+import { HOLD_HELP, parseCmd, type Cmd } from './commands.ts';
 import { installHelpers } from './cinemas/pageHelpers.ts';
 import type { GrabResult, SeatRule } from './cinemas/types.ts';
-import { config, type Target } from './config.ts';
-import { listenTelegram, notify, replyTelegram } from './notify.ts';
+import { config, inRange, targetFromKey, type Target } from './config.ts';
+import { notify } from './notify.ts';
+import { takeSeatMapSlots } from './rateLimit.ts';
 import { clearSkips, describeSkips, rememberSkip, skipCount, skippedSeats } from './skipMemory.ts';
+import {
+  answerButton, button, clearButtons, listenTelegram, replyTelegram, sendPhoto, setWaiting, tgEnabled,
+  type Buttons, type Incoming,
+} from './telegram.ts';
 
 const args = new Set(process.argv.slice(2));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -15,7 +22,13 @@ const log = (msg: string) => console.log(`[${ts()}] ${msg}`);
 // 환경 파일 이름(cgv- / lotte- / megabox-)으로 정해진 영화관. 사이트별 화면 조작은 전부 이 안에 있다
 const cinema = await loadCinema(config.cinema);
 
-// ── 사용자 입력 (콘솔 또는 텔레그램 답장) ─────────────────
+// 탭 화면을 jpeg 로 (텔레그램 사진용). 못 찍으면 undefined
+async function shot(p: Page): Promise<Buffer | undefined> {
+  if (p.isClosed()) return undefined;
+  return p.screenshot({ type: 'jpeg', quality: 70, timeout: 8000 }).catch(() => undefined);
+}
+
+// ── 사용자 입력 (콘솔 또는 텔레그램 답장 · 버튼) ─────────────
 type Source = '콘솔' | '텔레그램';
 interface Input { line: string; src: Source }
 const inputWaiters: ((i: Input) => void)[] = [];
@@ -23,31 +36,65 @@ const inputWaiters: ((i: Input) => void)[] = [];
 let describeStatus = (): string => '감시 준비 중';
 // '정리' 는 watch() 가 채운다
 let cleanupTabs = async (): Promise<string> => '감시 준비 중이라 정리할 탭이 없습니다.';
-const CLEANUP_CMDS = ['정리', '/정리', 'clean', '/clean'];
-const MEMORY_CMDS = ['기억', '/기억', 'memory', '/memory'];
-const RESET_CMDS = ['초기화', '/초기화', 'reset', '/reset'];
+// '화면' 으로 보낼 탭 (watch() 가 채운다)
+let screenPage = (): Page | null => null;
+// 좌석 확보 알림 번호 — 버튼에 같이 넣어 두고, 지난 알림의 버튼은 무시한다
+let holdSeq = 0;
+let activeHold: number | null = null;
+
+// '화면': 확보한 탭(없으면 가장 최근에 본 회차 탭)을 찍어 텔레그램으로. 잘 보냈으면 null
+async function sendScreen(): Promise<string | null> {
+  if (!tgEnabled) return '텔레그램이 설정되지 않아 화면을 보낼 곳이 없습니다.';
+  const p = screenPage();
+  if (!p || p.isClosed()) return '보여 줄 화면이 없습니다.';
+  const img = await shot(p);
+  if (!img) return '화면을 찍지 못했습니다.';
+  await sendPhoto(img, `지금 화면 — ${p.url().slice(0, 200)}`);
+  return null;
+}
+
 // 좌석 확보 대기 중에도 바로 처리하는 명령
-const instantCommand = (cmd: string): (() => Promise<string>) | null => {
-  if (CLEANUP_CMDS.includes(cmd)) {
+const instantCommand = (cmd: Cmd | null): (() => Promise<string | null>) | null => {
+  if (cmd === 'clean') {
     return () => cleanupTabs().catch((e) => `탭 정리 실패: ${(e as Error).message.split('\n')[0]}`);
   }
-  if (MEMORY_CMDS.includes(cmd)) return async () => describeSkips();
-  if (RESET_CMDS.includes(cmd)) {
+  if (cmd === 'memory') return async () => describeSkips();
+  if (cmd === 'reset') {
     return async () => {
       const n = clearSkips();
       return n ? `기억한 좌석 ${n}개를 지웠습니다 — 이제 그 좌석들도 다시 잡습니다.` : '지울 기억이 없습니다.';
     };
   }
+  if (cmd === 'screen') return sendScreen;
+  if (cmd === 'status') return async () => describeStatus();
   return null;
 };
-const onInput = (raw: string, src: Source) => {
+
+const BUTTON_ACK: Partial<Record<Cmd, string>> = {
+  paid: '확인 — 알림을 멈춥니다',
+  release: '좌석을 놓고 다시 감시합니다',
+  quit: '감시를 종료합니다',
+  screen: '화면을 찍는 중…',
+};
+
+// btn = 텔레그램 버튼으로 온 것 (그 버튼이 달린 알림 번호와 응답용 번호)
+function onInput(raw: string, src: Source, btn?: { seq: number; queryId: string }): void {
   const line = raw.trim();
   if (!line) return;
-  const run = instantCommand(line.toLowerCase());
+  const cmd = parseCmd(line);
+  if (btn) {
+    if (cmd !== 'screen' && btn.seq !== activeHold) {
+      void answerButton(btn.queryId, '이미 끝난 알림입니다');
+      return;
+    }
+    void answerButton(btn.queryId, cmd ? BUTTON_ACK[cmd] : undefined);
+  }
+  const run = instantCommand(cmd);
   if (run) {
     void run()
       .catch((e) => `명령 실패: ${(e as Error).message.split('\n')[0]}`)
       .then((msg) => {
+        if (!msg) { log(`${src} 요청 — 화면을 텔레그램으로 보냈습니다`); return; }
         log(msg);
         if (src === '텔레그램') void replyTelegram(msg);
       });
@@ -55,39 +102,47 @@ const onInput = (raw: string, src: Source) => {
   }
   const w = inputWaiters.shift();
   if (w) { w({ line, src }); return; }
+  if (cmd === 'quit') {
+    log(`${src} 에서 종료 요청`);
+    if (src === '텔레그램') void replyTelegram('감시를 종료합니다.');
+    void shutdown(0);
+    return;
+  }
   if (src === '텔레그램') void replyTelegram(describeStatus());
-};
+}
+const onTelegram = (i: Incoming) => onInput(i.text, '텔레그램', i.queryId ? { seq: i.seq ?? -1, queryId: i.queryId } : undefined);
+
 const rl = readline.createInterface({ input: process.stdin });
 rl.on('line', (line) => onInput(line, '콘솔'));
-const nextInput = () => new Promise<Input>((r) => inputWaiters.push(r));
+// 다음 입력. signal 이 끊기면(자동 감지로 끝남) null
+function nextInput(signal?: AbortSignal): Promise<Input | null> {
+  return new Promise((resolve) => {
+    const w = (i: Input) => resolve(i);
+    inputWaiters.push(w);
+    signal?.addEventListener('abort', () => {
+      const k = inputWaiters.indexOf(w);
+      if (k >= 0) inputWaiters.splice(k, 1);
+      resolve(null);
+    }, { once: true });
+  });
+}
 
 // ── 브라우저 ───────────────────────────────────────────
-async function openBrowser(): Promise<{ ctx: BrowserContext; page: Page }> {
-  const ctx = await chromium.launchPersistentContext(config.profileDir, {
-    channel: config.browserPath ? undefined : config.browserChannel,
-    executablePath: config.browserPath || undefined,
-    headless: config.headless,
-    viewport: { width: 1280, height: 900 },
-    locale: 'ko-KR',
-  });
-  // 좌석 화면 조작에 쓰는 공통 헬퍼를 모든 페이지에 미리 심어 둔다
-  await ctx.addInitScript(installHelpers);
-  // 탭 제목 앞에 라벨을 붙여 봇이 띄운 창인지 바로 알아보게 한다.
-  // 사이트가 페이지를 넘길 때마다 제목을 다시 쓰므로 <head> 변화를 지켜보며 다시 붙인다
-  if (config.tabLabel) {
-    await ctx.addInitScript((label: string) => {
-      const prefix = `[${label}] `;
-      const fix = () => {
-        if (!document.title.startsWith(prefix)) document.title = prefix + document.title;
-      };
-      document.addEventListener('DOMContentLoaded', () => {
-        fix();
-        new MutationObserver(fix).observe(document.head, { childList: true, subtree: true, characterData: true });
-      });
-    }, config.tabLabel);
-  }
-  const page = ctx.pages()[0] ?? (await ctx.newPage());
-  return { ctx, page };
+// 브라우저는 PROFILE_DIR 이 같은 환경들이 같이 쓴다 (browser.ts). 이 환경은 자기 탭(탭 그룹)만 다룬다
+async function openBrowser(): Promise<{ tabs: BotTabs; page: Page }> {
+  const tabs = await openBotTabs();
+  // 좌석 화면 조작에 쓰는 공통 헬퍼를 모든 페이지에 미리 심어 둔다 (이미 있으면 그냥 넘어감)
+  await tabs.ctx.addInitScript(installHelpers);
+  const page = await tabs.newPage();
+  return { tabs, page };
+}
+
+// 결제 화면으로 보이는 탭: 영화관의 결제 페이지, 영화관 밖 사이트(PG·카드사 창), 그런 탭이 띄운 팝업
+async function looksLikePayment(p: Page, depth = 0): Promise<boolean> {
+  const url = p.url();
+  if (/^https?:/.test(url) && (!cinema.isOwnHost(new URL(url).hostname) || cinema.isPaymentUrl(url))) return true;
+  const opener = depth < 5 ? await p.opener().catch(() => null) : null;
+  return !!opener && looksLikePayment(opener, depth + 1);
 }
 
 const isLoggedIn = (ctx: BrowserContext) => cinema.isLoggedIn(ctx);
@@ -109,86 +164,187 @@ async function waitForLogin(ctx: BrowserContext, page: Page): Promise<void> {
   log('로그인 확인됨');
 }
 
+// ── 좌석을 잡은 뒤 ─────────────────────────────────────
 type HoldAction = 'paid' | 'resume' | 'quit';
 
-// 좌석을 잡은 뒤: 사용자가 콘솔에 답할 때까지 알림을 반복한다.
-// atPayment = 결제 화면까지 갔는지. 못 갔으면(PARTIAL 등) 잡혔는지 모르니 '확인 필요' 로 알린다
-async function holdLoop(page: Page, target: Target, r: GrabResult, atPayment: boolean): Promise<HoldAction> {
-  let held = r.status === 'HELD' && atPayment;
-  const title = () => held
+// 결제 화면이 떠 있는지 (영화관이 따로 알려 주면 그걸로, 아니면 주소로)
+const atPaymentNow = async (p: Page): Promise<boolean> =>
+  !p.isClosed() && (cinema.isAtPayment ? await cinema.isAtPayment(p) : cinema.isPaymentUrl(p.url()));
+
+// 결제 완료 화면의 문구. '예매 완료 후 취소…' 같은 안내문은 빼고, 결제 화면에 처음부터 있던 문구면 아예 안 본다
+const DONE_RE = /(예매|결제)가?\s*(정상적으로\s*)?완료\s*(되었습니다|됐습니다|되었어요)|예매\s*완료(?!\s*(후|되면|시|전|를|하))/;
+async function pageSaysDone(p: Page): Promise<boolean> {
+  if (p.isClosed()) return false;
+  for (const f of p.frames()) {
+    const txt = await f.evaluate(() => document.body?.innerText ?? '').catch(() => '');
+    if (DONE_RE.test(txt)) return true;
+  }
+  return false;
+}
+
+// 이 탭(root)이 연 팝업(PG·카드사 창)이 열려 있는지 — 결제 중
+async function hasPopup(tabs: BotTabs, root: Page): Promise<boolean> {
+  for (const p of tabs.pages()) {
+    if (p === root) continue;
+    let op = await p.opener().catch(() => null);
+    for (let i = 0; op && i < 5; i++) {
+      if (op === root) return true;
+      op = await op.opener().catch(() => null);
+    }
+  }
+  return false;
+}
+
+// 확보한 탭의 지금 상태: 결제 중 / 결제 완료 / 결제 화면을 벗어남(시간 초과·취소·탭 닫힘)
+async function paymentState(tabs: BotTabs, p: Page, checkDone: boolean): Promise<'pay' | 'done' | 'gone'> {
+  if (p.isClosed()) return 'gone';
+  if (checkDone && await pageSaysDone(p)) return 'done';
+  const url = p.url();
+  if (/^https?:/.test(url) && !cinema.isOwnHost(new URL(url).hostname)) return 'pay'; // PG 사이트로 넘어간 화면
+  if (await atPaymentNow(p) || await hasPopup(tabs, p)) return 'pay';
+  return 'gone';
+}
+
+const afterPaidText = () => config.afterPaid === 'stop' ? '감시를 끝냅니다.'
+  : config.afterPaid === 'continue' ? '이 회차는 빼고 나머지 회차를 계속 감시합니다.'
+  : '결제 탭은 그대로 두고, 새 탭으로 이 회차도 다시 자리를 잡으러 갑니다.';
+
+// 좌석을 잡은 뒤: 사용자가 답할 때까지 알림을 반복하면서 화면도 지켜본다.
+//  - 결제 완료 화면이 뜨면 ㅇㅇ 로 본다 / 결제 화면이 닫히면(시간 초과 등) 좌석을 놓고 다시 감시한다
+//  - 결제화면까지 못 간 '확인 필요'(PARTIAL 등)는 사람이 넘어가면 '확보' 로 다시 알리고, CHECK_TIMEOUT_MIN 동안 그대로면 다시 감시한다
+// atPayment = 결제 화면까지 갔는지
+async function holdLoop(tabs: BotTabs, page: Page, target: Target, r: GrabResult, atPayment: boolean): Promise<HoldAction> {
+  const seq = ++holdSeq;
+  activeHold = seq;
+  setWaiting(true);
+  const st = { held: r.status === 'HELD' && atPayment, over: false, auto: null as { action: 'paid' | 'resume'; why: string } | null };
+  const ids: number[] = [];
+  const keyboard = (): Buttons => [
+    [button('✅ 결제함', seq, 'y'), button('↩️ 좌석 놓기', seq, 'r')],
+    [button('📷 화면', seq, 'shot'), button('⏹ 종료', seq, 'q')],
+  ];
+  const title = () => st.held
     ? `${cinema.name} 좌석 확보! ${r.seat} · ${target.label}`
     : `${cinema.name} 좌석 잡다 멈춤 — 확인 필요 ${r.seat} · ${target.label}`;
   const body = () => [
     `좌석: ${r.seat}`,
     `시간: ${target.label}`,
     `상영: ${config.movie} ${config.screen}${r.price ? ` · ${r.price}` : ''}`,
-    held ? '결제화면 대기중 — 바로 결제하세요' : `결제화면까지 못 감 — 브라우저 창에서 직접 확인하세요${r.msg ? ` (${r.msg})` : ''}`,
+    st.held ? '결제화면 대기중 — 바로 결제하세요' : `결제화면까지 못 감 — 브라우저 창에서 직접 확인하세요${r.msg ? ` (${r.msg})` : ''}`,
   ].join('\n');
+  const footer = `버튼 또는 답장: ${HOLD_HELP}`;
+  const send = async (text: string, photo?: Buffer) => {
+    if (st.over) return;
+    const id = await notify(title(), text, { buttons: keyboard(), photo });
+    if (id === undefined) return;
+    if (st.over) void clearButtons([id]);
+    else ids.push(id);
+  };
   const announce = async () => {
     console.log('\n' + '='.repeat(60));
     console.log(` ${title()}`);
     console.log(body().split('\n').map((l) => '   ' + l).join('\n'));
-    console.log(' 열린 브라우저 창에서 결제하세요. 그 다음 콘솔이나 텔레그램에 답장:');
-    console.log('   ㅇㅇ / y : 확인 (알림 중지 → 결제 탭은 두고 새 탭으로 다시 자리 잡기)');
-    console.log('   r        : 결제 안 함 → 좌석 놓고 이 회차도 다시 감시');
-    console.log('   (ㅇㅇ · r 로 답한 좌석은 기억해 두고 다시 안 잡음 — 텔레그램 초기화 로 지움)');
-    console.log('   q        : 종료');
+    console.log(' 열린 브라우저 창에서 결제하세요. 그 다음 콘솔이나 텔레그램(버튼)에 답:');
+    console.log('   ㅇㅇ · y · 네 · 결제 · 1 : 확인 (알림 중지 → 결제 탭은 두고 새 탭으로 다시 자리 잡기)');
+    console.log('   r · 놓기 · 패스 · 2      : 결제 안 함 → 좌석 놓고 이 회차도 다시 감시');
+    console.log('   (위 둘로 답한 좌석은 기억해 두고 다시 안 잡음 — 텔레그램 초기화 로 지움)');
+    console.log('   q · 종료 · 그만          : 종료        화면 · 사진 · 3 : 화면 사진');
+    console.log('   답이 없어도: 결제 완료 화면이 뜨면 ㅇㅇ 로, 결제 화면이 닫히면(시간 초과) 다시 감시로 넘어갑니다');
     console.log('='.repeat(60) + '\n');
-    await notify(title(), `${body()}
-텔레그램에 ㅇㅇ 답장하면 알림 중지 · r = 좌석 놓기 · q = 종료`);
+    await send(`${body()}\n${footer}`, await shot(page));
   };
 
   await announce();
-  const timer = setInterval(() => void notify(title(), `${body()}
-(응답 대기중 — 텔레그램에 ㅇㅇ 답장하면 알림 중지 · r = 좌석 놓기 · q = 종료)`), config.remindMs);
-  // 결제화면까지 못 갔으면 계속 지켜본다 — 사람이 브라우저에서 리캡차 등을 풀고 넘어가면 '확보' 로 다시 알린다
+  const remind = setInterval(() => void send(`${body()}\n(응답 대기중 — ${footer})`), config.remindMs);
+
+  const ac = new AbortController();
+  const finish = (action: 'paid' | 'resume', why: string) => {
+    if (st.auto) return;
+    st.auto = { action, why };
+    ac.abort();
+  };
+  // 결제 화면에 처음부터 '완료' 문구가 있으면(안내문 등) 완료 감지를 끈다 — 잘못 ㅇㅇ 로 보지 않게
+  let checkDone = st.held && !(await pageSaysDone(page));
+  const startedAt = Date.now();
+  let gone = 0;
   let checking = false;
-  const watcher = held || !cinema.isAtPayment ? undefined : setInterval(async () => {
-    if (held || checking) return;
+  const watcher = setInterval(async () => {
+    if (checking || st.auto) return;
     checking = true;
     try {
-      if (await cinema.isAtPayment!(page)) {
-        held = true;
-        log(`결제화면 확인 — ${r.seat} 선점됨`);
-        await announce();
+      if (!st.held) {
+        // 사람이 리캡차 등을 풀고 넘어가면 '확보' 로 다시 알린다
+        if (await atPaymentNow(page).catch(() => false)) {
+          st.held = true;
+          checkDone = !(await pageSaysDone(page));
+          log(`결제화면 확인 — ${r.seat} 선점됨`);
+          await announce();
+        } else if (page.isClosed()) {
+          finish('resume', '좌석 화면 탭이 닫혔습니다');
+        } else if (Date.now() - startedAt > config.checkTimeoutMs) {
+          finish('resume', `${Math.round(config.checkTimeoutMs / 60_000)}분 동안 결제 화면으로 넘어가지 않았습니다`);
+        }
+        return;
       }
-    } finally {
+      const s = await paymentState(tabs, page, checkDone);
+      if (s === 'done') finish('paid', '결제 완료 화면이 떴습니다');
+      // 페이지가 넘어가는 순간을 잘못 보지 않게 연속 3번(약 4.5초) 확인
+      else if (s === 'gone') { if (++gone >= 3) finish('resume', '결제 화면이 닫혔습니다 (시간 초과 · 취소로 보임)'); }
+      else gone = 0;
+    } catch { /* 페이지 이동 중 */ } finally {
       checking = false;
     }
   }, 1500);
+
   try {
     for (;;) {
-      const { line, src } = await nextInput();
-      const cmd = line.toLowerCase();
-      log(`${src} 응답: ${line}`);
-      if (['ㅇㅇ', 'ㅇ', 'y', 'yes', 'ok'].includes(cmd)) {
-        const next = config.afterPaid === 'stop' ? '감시를 끝냅니다.'
-          : config.afterPaid === 'continue' ? '이 회차는 빼고 나머지 회차를 계속 감시합니다.'
-          : '결제 탭은 그대로 두고, 새 탭으로 이 회차도 다시 자리를 잡으러 갑니다.';
-        if (r.seat) rememberSkip(target, r.seat, 'ㅇㅇ');
-        void replyTelegram(`확인 — ${target.label} ${r.seat} 알림 중지 (이 좌석은 기억해 두고 다시 안 잡음). ${next}`);
-        return 'paid';
-      }
-      if (cmd === 'r') {
-        // 확보까지 못 간 좌석은 기억하지 않는다 — 다음에 다시 잡을 수 있게
-        if (r.seat && held) rememberSkip(target, r.seat, 'r');
-        void replyTelegram(`${target.label} ${r.seat} 좌석을 놓고 다시 감시합니다${held ? ' (이 좌석은 기억해 두고 다시 안 잡음)' : ''}.`);
+      const inp = await nextInput(ac.signal);
+      if (!inp) {
+        const a = st.auto!;
+        if (a.action === 'paid') {
+          if (r.seat) rememberSkip(target, r.seat, 'ㅇㅇ');
+          log(`${a.why} — ${target.label} ${r.seat} 결제 완료로 봅니다. ${afterPaidText()}`);
+          void notify(`${cinema.name} 결제 완료 확인 ${r.seat} · ${target.label}`, `${a.why}. 이 좌석은 기억해 두고 다시 안 잡습니다.\n${afterPaidText()}`);
+          return 'paid';
+        }
+        log(`${a.why} — ${target.label} 좌석 ${r.seat} 를 놓고 다시 감시합니다`);
+        void notify(`${cinema.name} 다시 감시 · ${target.label}`, `${a.why} → ${r.seat} 는 기억하지 않고 이 회차를 다시 감시합니다.\n결제를 마친 거였다면 다음 확보 알림에 ㅇㅇ 로 답해 주세요.`);
         return 'resume';
       }
-      if (cmd === 'q') { void replyTelegram('감시를 종료합니다.'); return 'quit'; }
-      const help = 'ㅇㅇ(확인) / r(좌석 놓고 다시 감시) / q(종료) 중 하나로 답해 주세요.';
+      const { line, src } = inp;
+      const cmd = parseCmd(line);
+      log(`${src} 응답: ${line}`);
+      if (cmd === 'paid') {
+        if (r.seat) rememberSkip(target, r.seat, 'ㅇㅇ');
+        void replyTelegram(`확인 — ${target.label} ${r.seat} 알림 중지 (이 좌석은 기억해 두고 다시 안 잡음). ${afterPaidText()}`);
+        return 'paid';
+      }
+      if (cmd === 'release') {
+        // 확보까지 못 간 좌석은 기억하지 않는다 — 다음에 다시 잡을 수 있게
+        if (r.seat && st.held) rememberSkip(target, r.seat, 'r');
+        void replyTelegram(`${target.label} ${r.seat} 좌석을 놓고 다시 감시합니다${st.held ? ' (이 좌석은 기억해 두고 다시 안 잡음)' : ''}.`);
+        return 'resume';
+      }
+      if (cmd === 'quit') { void replyTelegram('감시를 종료합니다.'); return 'quit'; }
+      const help = `${HOLD_HELP} 중 하나로 답해 주세요. 알림의 버튼을 눌러도 됩니다.`;
       console.log(help);
       if (src === '텔레그램') void replyTelegram(help);
     }
   } finally {
-    clearInterval(timer);
+    st.over = true;
+    clearInterval(remind);
     clearInterval(watcher);
+    ac.abort();
+    activeHold = null;
+    setWaiting(false);
+    void clearButtons(ids);
   }
 }
 
 // ── 감시 ──────────────────────────────────────────────
 // 맨 앞 '감시' 탭이 잔여석 수를 자주 확인하고, 회차마다 하나씩 있는 '회차' 탭이 좌석표를 열어 잡는다.
-// 좌석표 요청은 영화관(특히 CGV)이 너무 잦으면 24시간 차단하므로 전체 합계를 분당 상한으로 묶는다.
+// 좌석표 요청은 영화관(특히 CGV)이 너무 잦으면 24시간 차단하므로 같은 영화관 환경 전체 합계를 분당 상한으로 묶는다.
+// 잔여석 조회에 아직 안 보이는 회차(예매 열리기 전)는 좌석표를 열지 않고 기다리다가, 보이는 순간 알리고 바로 들어간다.
 
 interface Worker {
   t: Target;
@@ -202,6 +358,7 @@ interface Worker {
 }
 
 const rowName = (i: number) => String.fromCharCode(65 + i);
+const NOT_SEEN = '아직 안 보임 (예매 열리기 전?)';
 
 const STATUS_TEXT: Record<string, string> = {
   HELD: '확보',
@@ -214,18 +371,23 @@ const STATUS_TEXT: Record<string, string> = {
   ERR: '오류',
 };
 
-async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
+async function watch(tabs: BotTabs, sweepPage: Page): Promise<void> {
+  const ctx = tabs.ctx;
+  const targets: Target[] = [...config.targets]; // 시간대(TARGETS 의 * · 18:00-23:00)에 맞는 회차가 보이면 여기에 늘어난다
   const done = new Set<string>(); // 결제 완료로 뺀 회차
+  const seen = new Set<string>(); // 잔여석 조회에 보인 회차 (예매가 열린 회차)
   const history = new Map<string, number[]>(); // 회차별 최근 잔여석 3개
-  const pendingRises = new Set<string>(); // 잔여석이 늘어 바로 들어가 봐야 하는 회차
-  const seatMapTimes: number[] = []; // 최근 1분 좌석표 요청 시각
+  const pendingRises = new Set<string>(); // 잔여석이 늘어(또는 예매가 열려) 바로 들어가 봐야 하는 회차
   const alerted = { errors: false, theater: false, login: false };
   let errStreak = 0;
   let heldCount = 0; // 좌석을 잡고 결제 대기 중인 수 — 0 이 아니면 다른 진입을 멈춘다
+  let heldPage: Page | null = null; // '화면' 명령용
   let stopped = false;
   let blocked = false; // 영화관이 좌석표를 막았으면(429) 진입을 멈춘다
 
-  const live = () => config.targets.filter((t) => t.at.getTime() > Date.now() && !done.has(t.key));
+  const live = () => targets.filter((t) => t.at.getTime() > Date.now() && !done.has(t.key));
+  const liveRanges = () => config.ranges.filter((r) => r.end.getTime() > Date.now());
+  const sweepDays = () => [...new Set([...live().map((t) => t.ymd), ...liveRanges().map((r) => r.ymd)])];
 
   // 좌석표 응답을 지켜본다: 새로 받았는지 확인하고, 429(차단)이면 바로 멈춘다
   const onBlocked = async () => {
@@ -244,13 +406,14 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
 
   // 회차 탭 만들기 (감시 탭은 첫 번째 탭)
   const workers = new Map<string, Worker>();
-  for (const t of live()) {
-    const page = await ctx.newPage();
+  const addWorker = async (t: Target) => {
+    const page = await tabs.newPage();
     await page.goto(cinema.scheduleUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
-    const w: Worker = { t, page, busy: false, lastScan: 0, parked: false, retryAt: 0, seatLoads: 0, lastText: '아직 확인 전' };
+    const w: Worker = { t, page, busy: false, lastScan: 0, parked: false, retryAt: 0, seatLoads: 0, lastText: NOT_SEEN };
     watchSeatLoads(w);
     workers.set(t.key, w);
-  }
+  };
+  for (const t of live()) await addWorker(t);
   await sweepPage.bringToFront();
 
   // 텔레그램에 아무 말이나(예: 상태) 보내면 지금 상황으로 답한다
@@ -260,21 +423,25 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
       const n = history.get(t.key)?.at(-1);
       return `${t.label} · 잔여 ${n ?? '-'} · ${w?.lastText ?? '-'}`;
     });
+    const waitingRanges = liveRanges()
+      .filter((r) => !live().some((t) => inRange(r, t.key)))
+      .map((r) => `${r.label} · 맞는 회차 아직 없음 (예매 열리기 전?)`);
     return [
       heldCount ? '좌석 확보 — 결제 대기 중' : blocked ? '좌석표 차단(429) — 잔여석 수만 확인 중' : '감시 중',
       ...lines,
+      ...waitingRanges,
       `기억한 좌석 ${skipCount()}개 (기억 = 목록, 초기화 = 지우기)`,
     ].join('\n');
   };
 
-  // '정리': 감시 탭, 자리를 보고 있는 회차 탭, 결제 화면으로 보이는 탭만 남기고 나머지를 닫는다.
-  // 결제 화면 = 영화관의 결제 페이지, 영화관 밖 사이트(PG·카드사 창), 그런 탭이 띄운 팝업
-  const looksLikePayment = async (p: Page, depth = 0): Promise<boolean> => {
-    const url = p.url();
-    if (/^https?:/.test(url) && (!cinema.isOwnHost(new URL(url).hostname) || cinema.isPaymentUrl(url))) return true;
-    const opener = depth < 5 ? await p.opener().catch(() => null) : null;
-    return !!opener && looksLikePayment(opener, depth + 1);
+  screenPage = () => {
+    if (heldPage && !heldPage.isClosed()) return heldPage;
+    const recent = [...workers.values()].filter((w) => w.lastScan && !w.page.isClosed()).sort((a, b) => b.lastScan - a.lastScan)[0];
+    return recent?.page ?? sweepPage;
   };
+
+  // '정리': 감시 탭, 자리를 보고 있는 회차 탭, 결제 화면으로 보이는 탭만 남기고 나머지를 닫는다.
+  // 이 환경의 탭(탭 그룹과 그 탭들이 연 팝업)만 본다 — 같은 브라우저의 다른 환경 탭은 건드리지 않는다
   cleanupTabs = async () => {
     const watching = new Set<Page>();
     for (const w of workers.values()) {
@@ -283,7 +450,7 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
     }
     let paying = 0;
     let closed = 0;
-    for (const p of ctx.pages()) {
+    for (const p of tabs.pages()) {
       if (p === sweepPage || watching.has(p)) continue;
       if (await looksLikePayment(p)) { paying++; continue; }
       await p.close().catch(() => {});
@@ -296,19 +463,15 @@ async function watch(ctx: BrowserContext, sweepPage: Page): Promise<void> {
   const centerLabel = config.centerRow % 1
     ? `${rowName(Math.floor(config.centerRow))}/${rowName(Math.ceil(config.centerRow))}`
     : rowName(config.centerRow);
-  log(`${cinema.name} ${config.siteName || config.siteNo} (${config.envFile}) 감시 시작: ${live().map((t) => t.label).join(', ')} / ${config.movie} ${config.screen} — 탭 ${workers.size + 1}개`);
+  const what = [...live().map((t) => t.label), ...liveRanges().map((r) => `${r.label}(시간대)`)].join(', ');
+  log(`${cinema.name} ${config.siteName || config.siteNo} (${config.envFile}) 감시 시작: ${what} / ${config.movie} ${config.screen} — 탭 ${workers.size + 1}개`);
   log(`명당: ${rowName(config.rowMin)}~${rowName(config.rowMax)}열 ${config.colMin}~${config.colMax}번, 중심 ${centerLabel}열 ${config.centerCol}번` +
+    (config.people > 1 ? ` | ${config.people}명 — 같은 열에 붙은 ${config.people}자리` : '') +
     (config.testSeat ? ` | 테스트 좌석 ${config.testSeat}` : ''));
-  log(`주기: 잔여석 ${config.sweepMinMs / 1000}~${config.sweepMaxMs / 1000}초, 정기 점검 분당 ${config.scanPerMin}회, 좌석표 상한 분당 ${config.maxSeatMapPerMin}회`);
+  log(`주기: 잔여석 ${config.sweepMinMs / 1000}~${config.sweepMaxMs / 1000}초, 정기 점검 분당 ${config.scanPerMin}회, 좌석표 상한 분당 ${config.maxSeatMapPerMin}회 (${cinema.name} 환경 전체 합계)`);
 
-  // 좌석표 요청 n 회 분을 예약한다 (최근 1분 합계가 상한을 넘지 않게)
-  const takeSeatMapSlots = (n: number): boolean => {
-    const now = Date.now();
-    while (seatMapTimes.length && now - seatMapTimes[0] > 60_000) seatMapTimes.shift();
-    if (seatMapTimes.length + n > config.maxSeatMapPerMin) return false;
-    for (let i = 0; i < n; i++) seatMapTimes.push(now);
-    return true;
-  };
+  // 좌석표 요청 n 회 분을 예약한다 (같은 영화관 환경 전체의 최근 1분 합계가 상한을 넘지 않게 — rateLimit.ts)
+  const takeSlots = (n: number) => takeSeatMapSlots(n, config.maxSeatMapPerMin);
   // 좌석 화면에서 대기하며 좌석표만 새로 받을 수 있는 탭 (영화관이 refresh 를 지원할 때만)
   const isParked = (w: Worker) => w.parked && !!cinema.refresh?.isParked(w.page);
   const costOf = (w: Worker) => (isParked(w) ? cinema.refresh!.cost : 1);
@@ -326,7 +489,7 @@ ${msg}`);
     alerted.errors = false;
   };
 
-  // 좌석을 잡은 뒤의 처리 (결제 화면 → 알림 반복 → 사용자 응답).
+  // 좌석을 잡은 뒤의 처리 (결제 화면 → 알림 반복 → 사용자 응답 또는 자동 감지).
   // 두 탭이 거의 동시에 잡으면 하나씩 차례로 물어본다 (콘솔 입력이 섞이지 않게)
   let heldChain: Promise<void> = Promise.resolve();
   const handleHeld = (w: Worker, r: GrabResult): Promise<void> => {
@@ -335,14 +498,20 @@ ${msg}`);
     heldChain = run.catch(() => {});
     return run;
   };
+  const freshTab = async (w: Worker) => {
+    w.page = await tabs.newPage();
+    watchSeatLoads(w);
+    w.parked = false;
+  };
   const handleHeldOne = async (w: Worker, r: GrabResult) => {
     if (stopped) { await cinema.releaseSeat(w.page); return; }
+    heldPage = w.page;
     try {
       await w.page.bringToFront().catch(() => {});
       // HELD 가 아니면 결제화면으로 넘어갈 수 없으니 기다리지 않고 바로 알린다 (넘어가면 holdLoop 가 다시 알림)
       const atPayment = r.status === 'HELD' && await cinema.goToPayment(w.page);
       if (!atPayment) log(`결제화면 진입 실패 (${r.status} ${r.seat}). 브라우저 창에서 직접 확인하세요.`);
-      const action = await holdLoop(w.page, w.t, r, atPayment);
+      const action = await holdLoop(tabs, w.page, w.t, r, atPayment);
       if (action === 'quit') { stopped = true; return; }
       if (action === 'paid') {
         if (config.afterPaid === 'stop') { log('확인 — 종료합니다.'); stopped = true; return; }
@@ -351,9 +520,7 @@ ${msg}`);
           log(`확인 — ${w.t.label} 제외하고 계속 감시`);
         } else {
           // 결제 중일 수 있는 탭은 건드리지 않고, 이 회차는 새 탭에서 처음부터 다시 들어간다
-          w.page = await ctx.newPage();
-          watchSeatLoads(w);
-          w.parked = false;
+          await freshTab(w);
           w.retryAt = 0;
           w.lastText = '다시 들어가는 중';
           log(`확인 — 결제 탭은 그대로 두고 ${w.t.label} 새 탭으로 다시 감시`);
@@ -361,9 +528,12 @@ ${msg}`);
       } else {
         log('좌석을 놓고 감시를 재개합니다.');
         await cinema.releaseSeat(w.page);
+        if (w.page.isClosed()) await freshTab(w);
         w.parked = false;
+        w.retryAt = 0; // 바로 다시 들어간다
       }
     } finally {
+      heldPage = null;
       await sweepPage.bringToFront().catch(() => {});
     }
   };
@@ -371,15 +541,16 @@ ${msg}`);
   const seatRule = (t: Target): SeatRule => ({
     rowMin: config.rowMin, rowMax: config.rowMax, colMin: config.colMin, colMax: config.colMax,
     centerRow: config.centerRow, centerCol: config.centerCol, rowWeight: config.rowWeight,
-    allowPreferential: config.allowPreferential, testSeat: config.testSeat,
+    allowPreferential: config.allowPreferential, testSeat: config.testSeat, people: config.people,
     exclude: skippedSeats(t),
   });
 
   // 한 회차 탭에서 좌석표 확인
-  const walkIn = async (w: Worker, reason: '증가' | '정기' | '입장') => {
+  const walkIn = async (w: Worker, reason: '증가' | '오픈' | '정기' | '입장') => {
     w.busy = true;
     w.lastScan = Date.now();
     const t0 = Date.now();
+    let held = false;
     try {
       const mode = isParked(w) ? '새로고침' : '입장';
       const r = mode === '새로고침'
@@ -400,6 +571,7 @@ ${msg}`);
 
       if (r.status === 'HELD' || r.status === 'PARTIAL') {
         clearErrors();
+        held = true; // 다시 들어갈 때(retryAt)는 handleHeldOne 이 정한다
         await handleHeld(w, r);
         return;
       }
@@ -431,14 +603,13 @@ ${msg}`);
       w.parked = false;
       if (w.page.isClosed() || /crash/i.test(msg)) {
         await w.page.close().catch(() => {});
-        w.page = await ctx.newPage();
-        watchSeatLoads(w);
+        await freshTab(w);
       }
       await countError(`${w.t.label}: ${msg}`);
     } finally {
       w.busy = false;
       // 좌석 화면에 못 들어갔으면(매진 등) 한동안 쉬었다가 다시 시도 — 좌석표 요청을 아끼려고
-      if (!w.parked) w.retryAt = Date.now() + Math.max(60_000 / Math.max(config.scanPerMin, 0.1), 30_000);
+      if (!w.parked && !held) w.retryAt = Date.now() + Math.max(60_000 / Math.max(config.scanPerMin, 0.1), 30_000);
     }
   };
 
@@ -448,9 +619,10 @@ ${msg}`);
   };
   const sweepLoop = async () => {
     let n = 0;
+    // 오류 없이 한 번 다 조회하기 전까지는 보이는 회차를 '예매 열림' 으로 알리지 않는다 (처음부터 열려 있던 것)
+    let firstClean = true;
     while (!stopped) {
       const startedAt = Date.now();
-      const targets = live();
       try {
         // 오래 켜 둔 페이지는 가끔 새로 고친다
         if (n % 30 === 0 || !onOwnSite(sweepPage)) {
@@ -467,19 +639,54 @@ ${msg}`);
           n = 0;
           continue;
         }
-        const sw = await cinema.sweep(sweepPage, [...new Set(targets.map((t) => t.ymd))]);
+        const sw = await cinema.sweep(sweepPage, sweepDays());
+
+        // 시간대에 맞는 회차가 새로 보이면 감시 대상에 넣고 탭을 하나 더 연다
+        for (const key of Object.keys(sw.counts)) {
+          if (targets.some((t) => t.key === key) || !liveRanges().some((r) => inRange(r, key))) continue;
+          const t = targetFromKey(key);
+          if (!t || t.at.getTime() <= Date.now()) continue;
+          await addWorker(t);
+          targets.push(t);
+          log(`시간대에 맞는 회차 추가: ${t.label} (잔여 ${sw.counts[key]})`);
+        }
+
+        const cur = live();
         const rises: Target[] = [];
-        for (const t of targets) {
+        const opened: Target[] = [];
+        for (const t of cur) {
           const c = sw.counts[t.key];
           if (c === undefined) continue;
+          if (!seen.has(t.key)) {
+            seen.add(t.key);
+            if (!firstClean) opened.push(t);
+            const w = workers.get(t.key);
+            if (w?.lastText === NOT_SEEN) w.lastText = '들어가는 중';
+          }
           const h = history.get(t.key) ?? [];
           if (h.length && c > Math.max(...h)) rises.push(t);
           history.set(t.key, [...h, c].slice(-3));
         }
-        for (const t of rises) pendingRises.add(t.key);
+        for (const t of [...rises, ...opened]) pendingRises.add(t.key);
+        if (!sw.err) {
+          if (firstClean) {
+            const unseen = cur.filter((t) => !seen.has(t.key));
+            if (unseen.length) {
+              log(`아직 안 보이는 회차: ${unseen.map((t) => t.label).join(', ')} — 예매가 열리면 알리고 바로 들어갑니다 ` +
+                `(계속 안 보이면 MOVIE · SCREEN 이름을 확인하세요)`);
+            }
+          }
+          firstClean = false;
+        }
+        if (opened.length) {
+          const list = opened.map((t) => `${t.label} 잔여 ${sw.counts[t.key]}`);
+          log(`예매 열림: ${list.join(', ')} — 바로 들어갑니다`);
+          void notify(`${cinema.name} 예매 열림 · ${opened.map((t) => t.label).join(', ')}`,
+            `${config.movie} ${config.screen}\n${list.join('\n')}\n바로 좌석을 보러 들어갑니다.`);
+        }
         // 평소엔 조용히, 증가·오류가 있거나 1분에 한 번만 현황을 찍는다
         if (rises.length || sw.err || n % 6 === 1) {
-          log(`잔여석 ${targets.map((t) => `${t.label}:${sw.counts[t.key] ?? '-'}`).join(' ')}` +
+          log(`잔여석 ${cur.map((t) => `${t.label}:${sw.counts[t.key] ?? '-'}`).join(' ') || '(아직 볼 회차 없음)'}` +
             `${rises.length ? ` ▲ ${rises.map((t) => t.label).join(', ')}` : ''}${sw.err ? ` err${sw.err}` : ''}`);
         }
         if (sw.err) await countError(`잔여석 조회 실패 ${sw.err}건`);
@@ -499,37 +706,37 @@ ${msg}`);
     const routineGap = 60_000 / Math.max(config.scanPerMin, 0.1);
     let nextRoutine = Date.now() + 3000;
     while (!stopped) {
-      const targets = live();
-      if (!targets.length) {
+      const targetsNow = live();
+      if (!targetsNow.length && !liveRanges().length) {
         log('감시할 회차가 더 없습니다 (모두 지났거나 결제 완료). 종료합니다.');
         stopped = true;
         break;
       }
       if (heldCount === 0 && !blocked) {
-        // 1) 잔여석이 늘어난 회차 — 바로, 여러 개면 동시에
+        // 1) 잔여석이 늘어나거나 예매가 열린 회차 — 바로, 여러 개면 동시에
         for (const key of [...pendingRises]) {
           const w = workers.get(key);
           if (!w || done.has(key)) { pendingRises.delete(key); continue; }
           if (w.busy) continue;
-          if (!takeSeatMapSlots(costOf(w))) break; // 상한에 걸리면 다음 틈에
+          if (!takeSlots(costOf(w))) break; // 상한에 걸리면 다음 틈에
           pendingRises.delete(key);
-          void walkIn(w, '증가');
+          void walkIn(w, w.lastScan ? '증가' : '오픈');
         }
-        // 2) 아직 좌석 화면에 못 들어간 탭 — 들어가서 대기시킨다
-        for (const t of targets) {
+        // 2) 아직 좌석 화면에 못 들어간 탭 — 들어가서 대기시킨다 (예매가 열린 회차만)
+        for (const t of targetsNow) {
           const w = workers.get(t.key);
-          if (!w || w.busy || isParked(w) || pendingRises.has(t.key) || Date.now() < w.retryAt) continue;
-          if (!takeSeatMapSlots(1)) break;
+          if (!w || w.busy || isParked(w) || !seen.has(t.key) || pendingRises.has(t.key) || Date.now() < w.retryAt) continue;
+          if (!takeSlots(1)) break;
           void walkIn(w, '입장');
         }
         // 3) 정기 점검 — 대기 중인 탭을 가장 오래 안 본 것부터 새로고침
         if (Date.now() >= nextRoutine) {
-          const idle = targets
+          const idle = targetsNow
             .map((t) => workers.get(t.key))
             .filter((w): w is Worker => !!w && !w.busy && isParked(w) && !pendingRises.has(w.t.key))
             .sort((a, b) => a.lastScan - b.lastScan);
           const w = idle[0];
-          if (w && takeSeatMapSlots(costOf(w))) {
+          if (w && takeSlots(costOf(w))) {
             void walkIn(w, '정기');
             nextRoutine = Date.now() + routineGap * (0.85 + Math.random() * 0.3);
           }
@@ -549,41 +756,78 @@ async function main(): Promise<void> {
     await sleep(500);
     process.exit(0);
   }
-  // 텔레그램 답장이 프로그램까지 오는지 확인: 알림을 보내고 답장을 2분 기다린다
+  // 텔레그램 답장이 프로그램까지 오는지 확인: 알림을 보내고 답장(또는 버튼)을 2분 기다린다
   if (args.has('--test-reply')) {
-    void listenTelegram((text) => onInput(text, '텔레그램'));
+    activeHold = ++holdSeq;
+    setWaiting(true);
+    listenTelegram(onTelegram);
     await sleep(1500);
-    await notify(`[테스트] ${cinema.name} 답장 확인`, '이 메시지에 ㅇㅇ 이라고 답장해 보세요 (2분 안에)');
-    const got = await Promise.race([nextInput(), sleep(120_000).then(() => null)]);
+    await notify(`[테스트] ${cinema.name} 답장 확인`, '버튼을 누르거나 이 메시지에 ㅇㅇ 이라고 답장해 보세요 (2분 안에)', {
+      buttons: [[button('✅ 결제함', activeHold, 'y'), button('↩️ 좌석 놓기', activeHold, 'r')]],
+    });
+    const got = await nextInput(AbortSignal.timeout(120_000));
     if (got) {
       log(`${got.src} 답장 받음: ${got.line}`);
-      await replyTelegram(`받았어요: "${got.line}" — 좌석을 잡으면 이렇게 답장하면 알림이 멈춥니다.`);
+      await replyTelegram(`받았어요: "${got.line}" — 좌석을 잡으면 이렇게 답하면 알림이 멈춥니다.`);
     } else {
       log('2분 동안 답장이 없었습니다.');
     }
     process.exit(0);
   }
 
-  const { ctx, page } = await openBrowser();
-  ctx.on('close', () => { log('브라우저가 닫혀 종료합니다.'); process.exit(0); });
+  // 같은 프로필(브라우저)에서 같은 환경을 두 번, 또는 롯데시네마 환경을 두 개 돌리지 않게 막는다
+  if (!args.has('--login')) {
+    lockProfile(`env-${config.envFile}`, () => `${config.envFile} 가 이미 실행 중입니다 (같은 프로필 ${config.profileDir}).`);
+    if (cinema.onePerProfile) {
+      lockProfile(`cinema-${cinema.id}`, (other) =>
+        `${cinema.name} 환경(${other})이 이미 같은 브라우저(프로필 ${config.profileDir})에서 돌고 있습니다. ` +
+        `이 영화관은 예매 상태를 쿠키 하나에 저장해서 한 브라우저에 하나만 돌릴 수 있어요 — 이 환경 파일의 PROFILE_DIR 을 다르게 하세요.`);
+    }
+  }
+
+  const { tabs, page } = await openBrowser();
+  const ctx = tabs.ctx;
+  // 끝낼 때: 이 환경의 탭만 닫는다 (결제 중일 수 있는 탭은 남김). 브라우저는 다른 환경이 쓰고 있으면 그대로 둔다
+  let closing = false;
+  shutdown = async (code) => {
+    if (closing) return;
+    closing = true;
+    rl.close();
+    await Promise.race([tabs.closeAll(looksLikePayment).catch(() => {}), sleep(5000)]);
+    process.exit(code);
+  };
+  tabs.browser.on('disconnected', () => {
+    if (closing) return;
+    log('브라우저가 닫혀 종료합니다.');
+    process.exit(0);
+  });
 
   await waitForLogin(ctx, page);
   if (args.has('--login')) {
     log('로그인 저장 완료. 이제 npm start 로 감시를 시작하세요.');
-    await ctx.close();
+    await shutdown(0);
     return;
   }
 
-  void listenTelegram((text) => onInput(text, '텔레그램'));
+  listenTelegram(onTelegram);
   try {
-    await watch(ctx, page);
+    await watch(tabs, page);
   } finally {
-    rl.close();
-    await ctx.close().catch(() => {});
+    await shutdown(0);
   }
 }
 
+// Ctrl+C: 이 환경의 탭을 닫고 끝낸다. 한 번 더 누르면 바로 끝낸다
+let shutdown = async (code: number): Promise<void> => process.exit(code);
+let interrupted = false;
+process.on('SIGINT', () => {
+  if (interrupted) process.exit(130);
+  interrupted = true;
+  log('종료합니다 — 이 환경의 탭을 닫는 중 (바로 끝내려면 Ctrl+C 한 번 더)');
+  void shutdown(130);
+});
+
 main().catch((e) => {
   console.error(e);
-  process.exit(1);
+  void shutdown(1);
 });

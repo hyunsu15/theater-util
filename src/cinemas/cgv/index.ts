@@ -17,6 +17,7 @@ const scheduleUrl =
 // 단계 대기(여러 곳)만큼 제한 시간을 늘려서, 느리게 해도 시간 초과로 끊기지 않게 한다
 const stepArgs = () => ({ deadlineMs: config.stepTimeoutMs + config.stepDelayMs * 5, stepDelayMs: config.stepDelayMs });
 const pickArgs = (rule: SeatRule) => ({ ...rule, ...stepArgs() });
+const pickerArgs = () => ({ ...stepArgs(), people: config.people });
 
 // 처음 들어가기: 스케줄 → (매진이면 다른 회차 경유) → 인원 → 좌석 화면 → 명당 확인
 async function enter(page: Page, t: Target, rule: SeatRule): Promise<GrabResult> {
@@ -26,7 +27,7 @@ async function enter(page: Page, t: Target, rule: SeatRule): Promise<GrabResult>
     siteNo: config.siteNo, siteName: config.siteName, movie: config.movie, screen: config.screen, ymd: t.ymd, tgt: t.tgt, ...stepArgs(),
   });
   if (g.status !== 'OK') return g;
-  const o = await page.evaluate(openPickerInPage, stepArgs());
+  const o = await page.evaluate(openPickerInPage, pickerArgs());
   if (o.status !== 'OK') return o;
   const r = await page.evaluate(pickSeatInPage, pickArgs(rule));
   return g.msg ? { ...r, msg: [g.msg, r.msg].filter(Boolean).join(' ') } : r;
@@ -40,7 +41,7 @@ async function refreshParked(page: Page, t: Target, rule: SeatRule, seatLoads: (
   const before = seatLoads();
   const s2 = await page.evaluate(switchShowtimeInPage, { tgt: t.tgt, toOther: false, ...stepArgs() });
   if (s2.status !== 'OK') return s2;
-  const o = await page.evaluate(openPickerInPage, stepArgs());
+  const o = await page.evaluate(openPickerInPage, pickerArgs());
   if (o.status !== 'OK') return o;
   // 대상 회차 좌석표가 새로 도착할 때까지 (최대 5초) — 옛 좌석표를 읽으면 빈자리를 놓친다
   for (let i = 0; i < 50 && seatLoads() <= before; i++) await sleep(100);

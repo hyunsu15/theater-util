@@ -1,0 +1,8 @@
+{
+  "manifest_version": 3,
+  "name": "movie-watcher 탭 그룹",
+  "description": "movie-watcher 봇이 띄운 탭을 환경(영화관-이름)별 탭 그룹으로 묶습니다.",
+  "version": "1.0",
+  "permissions": ["tabGroups", "debugger"],
+  "background": { "service_worker": "mw-tabgroups.js" }
+}
