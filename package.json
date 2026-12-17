@@ -15,10 +15,10 @@
     "node": ">=23.6"
   },
   "dependencies": {
-    "playwright-core": "^1.55.0"
+    "playwright-core": "^1.66.0"
   },
   "devDependencies": {
-    "@types/node": "^24.0.0",
-    "typescript": "^5.9.0"
+    "@types/node": "^24.19.5",
+    "typescript": "^7.0.2"
   }
 }
