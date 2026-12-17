@@ -173,6 +173,15 @@ export function lockProfile(name: string, why: (otherEnv: string) => string): vo
   writeMark(`lock-${name}`);
 }
 
+// 같은 브라우저의 환경 여럿 중 하나만 해야 하는 일(로그인 창 띄우기 등)의 차례를 잡는다.
+// 잡으면 놓는 함수를, 다른 (살아 있는) 환경이 잡고 있으면 null 을 준다
+export function takeTurn(name: string): (() => void) | null {
+  if (!claimMark(`turn-${name}`)) return null;
+  const release = () => dropMark(`turn-${name}`);
+  process.once('exit', release);
+  return release;
+}
+
 // 이 브라우저를 쓰고 있는 다른 환경이 있는지 (있으면 끝날 때 브라우저를 닫지 않는다)
 const othersUsing = (): boolean => {
   try {

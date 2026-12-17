@@ -1,6 +1,6 @@
 import readline from 'node:readline';
 import type { BrowserContext, Page } from 'playwright-core';
-import { lockProfile, openBotTabs, type BotTabs } from './browser.ts';
+import { lockProfile, openBotTabs, takeTurn, type BotTabs } from './browser.ts';
 import { loadCinema } from './cinemas/index.ts';
 import { HOLD_HELP, parseCmd, type Cmd } from './commands.ts';
 import { installHelpers } from './cinemas/pageHelpers.ts';
@@ -147,20 +147,80 @@ async function looksLikePayment(p: Page, depth = 0): Promise<boolean> {
 
 const isLoggedIn = (ctx: BrowserContext) => cinema.isLoggedIn(ctx);
 
-// 로그인 폼에 캡차가 있어서 사람이 직접 해야 한다. 열린 창에서 로그인할 때까지 기다린다
-async function waitForLogin(ctx: BrowserContext, page: Page): Promise<void> {
-  if (await isLoggedIn(ctx)) return;
+// 간편 로그인(네이버·카카오 등) 창
+const SNS_LOGIN_HOST = /(^|\.)(nid\.naver\.com|kauth\.kakao\.com|accounts\.kakao\.com|id\.payco\.com|appleid\.apple\.com)$/;
+const hostOf = (p: Page): string => {
+  try { return new URL(p.url()).hostname; } catch { return ''; }
+};
+const onSnsLogin = (p: Page) => !p.isClosed() && SNS_LOGIN_HOST.test(hostOf(p));
+// 영화관 로그인 페이지에 있는지 (loginUrl 이 없는 영화관은 홈 화면의 레이어라 알 수 없다)
+function onLoginPage(p: Page): boolean {
+  if (p.isClosed() || !cinema.loginUrl) return false;
+  try {
+    const u = new URL(p.url());
+    const l = new URL(cinema.loginUrl);
+    const bare = (h: string) => h.replace(/^www\./, '');
+    return bare(u.hostname) === bare(l.hostname) && u.pathname.toLowerCase().startsWith(l.pathname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+// 로그인 창 띄우기. 이미 누가(다른 탭·환경) 로그인 화면을 띄워 놨으면 그 탭을 앞으로 가져오기만 한다 —
+// 로그인하는 도중에 다른 탭이 영화관 로그인 페이지를 또 열면 간편 로그인(네이버 등)의 인증 상태가 바뀌어
+// 방금 한 로그인이 튕기고 한 번 더 해야 한다
+async function openLogin(ctx: BrowserContext, page: Page): Promise<void> {
+  const open = ctx.pages().find((p) => onLoginPage(p) || onSnsLogin(p));
+  if (open) {
+    await open.bringToFront().catch(() => {});
+    log(`이미 열려 있는 ${cinema.name} 로그인 창에서 로그인해 주세요...`);
+    return;
+  }
   // 자동 로그인이면 사이트를 한 번 열 때 토큰이 다시 발급될 수 있다
   await page.goto(cinema.homeUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
   await sleep(3000);
   if (await isLoggedIn(ctx)) return;
   if (cinema.loginUrl) {
     await page.goto(cinema.loginUrl, { waitUntil: 'domcontentloaded' }).catch(() => {});
-    log(`열린 브라우저 창에서 ${cinema.name} 로그인을 해 주세요 (자동 로그인 체크 권장)...`);
+    log(`열린 브라우저 창에서 ${cinema.name} 로그인을 해 주세요 (자동 로그인 체크 권장, 네이버 로그인이면 '로그인 상태 유지'도)...`);
   } else {
     log(`열린 브라우저 창(${cinema.name} 홈)에서 위쪽 '로그인' 버튼을 눌러 로그인해 주세요...`);
   }
-  while (!(await isLoggedIn(ctx))) await sleep(3000);
+  await page.bringToFront().catch(() => {});
+}
+
+// 로그인 쿠키가 생긴 직후에도 사이트는 리다이렉트를 몇 번 더 거치며 자동 로그인 토큰 등을 마저 저장한다.
+// 그 사이에 탭을 다른 곳으로 옮기거나 닫으면 로그인이 반쯤만 저장돼 곧 다시 로그인해야 한다 — 끝날 때까지 기다린다
+async function settleLogin(ctx: BrowserContext, page: Page): Promise<void> {
+  for (let i = 0; i < 15 && (onLoginPage(page) || ctx.pages().some(onSnsLogin)); i++) await sleep(1000);
+  await sleep(2000);
+}
+
+// 로그인 폼에 캡차가 있어서 사람이 직접 해야 한다. 열린 창에서 로그인할 때까지 기다린다.
+// 같은 영화관 환경 여럿이 한 브라우저를 쓰면 로그인 창은 한 환경만 띄우고, 나머지는 로그인되길 기다리기만 한다
+async function waitForLogin(ctx: BrowserContext, page: Page): Promise<void> {
+  if (await isLoggedIn(ctx)) return;
+  let release: (() => void) | null = null;
+  let told = false;
+  try {
+    while (!(await isLoggedIn(ctx))) {
+      if (!release) {
+        release = takeTurn(`login-${cinema.id}`);
+        if (release) {
+          await openLogin(ctx, page);
+          continue;
+        }
+        if (!told) {
+          told = true;
+          log(`다른 환경이 ${cinema.name} 로그인 창을 띄웠습니다 — 그 창에서 로그인하면 여기도 이어갑니다...`);
+        }
+      }
+      await sleep(3000);
+    }
+    await settleLogin(ctx, page);
+  } finally {
+    release?.();
+  }
   log('로그인 확인됨');
 }
 
@@ -384,6 +444,9 @@ async function watch(tabs: BotTabs, sweepPage: Page): Promise<void> {
   let heldPage: Page | null = null; // '화면' 명령용
   let stopped = false;
   let blocked = false; // 영화관이 좌석표를 막았으면(429) 진입을 멈춘다
+  // 로그인이 풀렸으면 다시 로그인될 때까지 회차 탭이 페이지를 열지 않는다 —
+  // 로그인하는 도중에 다른 탭이 로그인 페이지로 튕기면 간편 로그인(네이버 등)이 깨져 한 번 더 해야 한다
+  let loginWait = false;
 
   const live = () => targets.filter((t) => t.at.getTime() > Date.now() && !done.has(t.key));
   const liveRanges = () => config.ranges.filter((r) => r.end.getTime() > Date.now());
@@ -576,6 +639,7 @@ ${msg}`);
         return;
       }
       if (r.status === 'NOLOGIN') {
+        loginWait = true;
         if (!alerted.login) {
           alerted.login = true;
           await notify(`${cinema.name} 로그인 풀림`, `${w.t.label} 확인 중 로그인 페이지로 이동됨
@@ -624,21 +688,25 @@ ${msg}`);
     while (!stopped) {
       const startedAt = Date.now();
       try {
-        // 오래 켜 둔 페이지는 가끔 새로 고친다
-        if (n % 30 === 0 || !onOwnSite(sweepPage)) {
-          await sweepPage.goto(cinema.scheduleUrl, { waitUntil: 'domcontentloaded' });
-        }
-        n++;
+        // 로그인부터 본다 — 풀린 채 예매 페이지를 열면 로그인 페이지로 튕겨 하고 있던 로그인을 깨뜨릴 수 있다
         if (!(await isLoggedIn(ctx))) {
+          loginWait = true;
           if (!alerted.login) {
             alerted.login = true;
             await notify(`${cinema.name} 로그인 풀림`, '열린 브라우저 창에서 다시 로그인해 주세요');
           }
           await waitForLogin(ctx, sweepPage);
           alerted.login = false;
+          loginWait = false;
           n = 0;
           continue;
         }
+        loginWait = false;
+        // 오래 켜 둔 페이지는 가끔 새로 고친다
+        if (n % 30 === 0 || !onOwnSite(sweepPage)) {
+          await sweepPage.goto(cinema.scheduleUrl, { waitUntil: 'domcontentloaded' });
+        }
+        n++;
         const sw = await cinema.sweep(sweepPage, sweepDays());
 
         // 시간대에 맞는 회차가 새로 보이면 감시 대상에 넣고 탭을 하나 더 연다
@@ -712,7 +780,7 @@ ${msg}`);
         stopped = true;
         break;
       }
-      if (heldCount === 0 && !blocked) {
+      if (heldCount === 0 && !blocked && !loginWait) {
         // 1) 잔여석이 늘어나거나 예매가 열린 회차 — 바로, 여러 개면 동시에
         for (const key of [...pendingRises]) {
           const w = workers.get(key);

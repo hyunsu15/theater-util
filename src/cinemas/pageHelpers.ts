@@ -41,6 +41,9 @@ export interface MwHelpers {
 export type MwWindow = Window & { __mw: MwHelpers };
 
 export function installHelpers(): void {
+  // 영화관 사이트에만 심는다 — 같은 브라우저의 네이버·카카오 로그인 창 등에 낯선 전역 변수가 보이면
+  // 자동화로 의심해 로그인을 한 번 더 시키는 일이 있다
+  if (!/(^|\.)(cgv|lottecinema|megabox)\.co\.kr$/.test(location.hostname)) return;
   const w = window as unknown as { __mw?: MwHelpers };
   if (w.__mw) return;
   const sl = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
